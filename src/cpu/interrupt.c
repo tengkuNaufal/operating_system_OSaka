@@ -8,6 +8,7 @@
 #include "header/cpu/interrupt.h"
 #include "header/cpu/gdt.h"
 #include "header/kernel-entrypoint.h"
+#include "header/driver/keyboard.h"
 
 void io_wait(void) {
     out(0x80, 0);
@@ -93,6 +94,7 @@ void main_interrupt_handler(struct InterruptFrame frame) {
         /* === IRQ: Keyboard === */
         case PIC1_OFFSET + IRQ_KEYBOARD: {
             // TODO: tambahkan handler keyboard (misal: buffer input)
+            keyboard_isr(); 
             pic_ack(IRQ_KEYBOARD);
             break;
         }
