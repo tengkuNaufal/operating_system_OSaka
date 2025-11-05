@@ -20,14 +20,14 @@ __attribute__((aligned(0x1000))) struct PageDirectory _paging_kernel_page_direct
     }
 };
 
-static struct PageManagerState page_manager_state = {
-    .page_frame_map = {
-        [0]                            = true,
-        [1 ... PAGE_FRAME_MAX_COUNT-1] = false
-    },
-    .free_page_frame_count = PAGE_FRAME_MAX_COUNT - 1,
-    .last_allocated_idx = 1 //indeks terakhir yang dipakai
-};
+// static struct PageManagerState page_manager_state = {
+//     .page_frame_map = {
+//         [0]                            = true,
+//         [1 ... PAGE_FRAME_MAX_COUNT-1] = false
+//     },
+//     .free_page_frame_count = PAGE_FRAME_MAX_COUNT - 1,
+//     .last_allocated_idx = 1 //indeks terakhir yang dipakai
+// };
 
 void update_page_directory_entry(
     struct PageDirectory *page_dir,
@@ -49,32 +49,32 @@ void flush_single_tlb(void *virtual_addr) {
 
 /* --- Memory Management --- */
 // TODO: Implement
-bool paging_allocate_check(uint32_t amount) {
-    // TODO: Check whether requested amount is available
-    return true;
-}
+// bool paging_allocate_check(uint32_t amount) {
+//     // TODO: Check whether requested amount is available
+//     return true;
+// }
 
 
-bool paging_allocate_user_page_frame(struct PageDirectory *page_dir, void *virtual_addr) {
-    /**
-     * TODO: Find free physical frame and map virtual frame into it
-     * - Find free physical frame in page_manager_state.page_frame_map[] using any strategies
-     * - Mark page_manager_state.page_frame_map[]
-     * - Update page directory with user flags:
-     *     > present bit    true
-     *     > write bit      true
-     *     > user bit       true
-     *     > pagesize 4 mb  true
-     */ 
-    return true;
-}
+// bool paging_allocate_user_page_frame(struct PageDirectory *page_dir, void *virtual_addr) {
+//     /**
+//      * TODO: Find free physical frame and map virtual frame into it
+//      * - Find free physical frame in page_manager_state.page_frame_map[] using any strategies
+//      * - Mark page_manager_state.page_frame_map[]
+//      * - Update page directory with user flags:
+//      *     > present bit    true
+//      *     > write bit      true
+//      *     > user bit       true
+//      *     > pagesize 4 mb  true
+//      */ 
+//     return true;
+// }
 
-bool paging_free_user_page_frame(struct PageDirectory *page_dir, void *virtual_addr) {
-    /* 
-     * TODO: Deallocate a physical frame from respective virtual address
-     * - Use the page_dir.table values to check mapped physical frame
-     * - Remove the entry by setting it into 0
-     */
-    return true;
-}
+// bool paging_free_user_page_frame(struct PageDirectory *page_dir, void *virtual_addr) {
+//     /* 
+//      * TODO: Deallocate a physical frame from respective virtual address
+//      * - Use the page_dir.table values to check mapped physical frame
+//      * - Remove the entry by setting it into 0
+//      */
+//     return true;
+// }
 
