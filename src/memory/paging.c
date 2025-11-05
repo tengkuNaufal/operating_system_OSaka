@@ -49,10 +49,11 @@ void flush_single_tlb(void *virtual_addr) {
 
 /* --- Memory Management --- */
 // TODO: Implement
-// bool paging_allocate_check(uint32_t amount) {
-//     // TODO: Check whether requested amount is available
-//     return true;
-// }
+bool paging_allocate_check(uint32_t amount) {
+    // TODO: Check whether requested amount is available
+    uint32_t need = (amount + PAGE_FRAME_SIZE - 1) / PAGE_FRAME_SIZE;
+    return (page_manager_state.free_page_frame_count >= need);
+}
 
 
 // bool paging_allocate_user_page_frame(struct PageDirectory *page_dir, void *virtual_addr) {

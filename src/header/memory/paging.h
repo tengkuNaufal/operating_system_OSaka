@@ -86,8 +86,8 @@ struct PageDirectory {
 struct PageManagerState {
     bool     page_frame_map[PAGE_FRAME_MAX_COUNT];
     uint32_t free_page_frame_count;
-    // TODO: Add if needed ...
     uint32_t last_allocated_idx;
+    // TODO: Add if needed ...
 } __attribute__((packed));
 
 
