@@ -1,11 +1,10 @@
 #ifndef _EXT2_H
 #define _EXT2_H
 
-#include "disk.h"
+#include "header/driver/disk.h"
 #include <stdint.h>
 #include <stdbool.h>
 #include <stddef.h>
-#include "../stdlib/stdtype.h"
 
 
 /* -- IF2130 File System constants -- */
@@ -393,5 +392,9 @@ void allocate_node_blocks(void *ptr, struct EXT2Inode *node, uint32_t prefered_b
  * @param inode location of the node
  */
 void sync_node(struct EXT2Inode *node, uint32_t inode);
+
+int8_t write(struct EXT2DriverRequest *request);
+int8_t read(struct EXT2DriverRequest request);
+int8_t delete(struct EXT2DriverRequest request);
 
 #endif

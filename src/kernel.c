@@ -10,9 +10,88 @@
 #include "header/driver/keyboard.h"
 #include "header/driver/disk.h"
 #include "header/memory/paging.h"
+#include "header/filesystem/ext2.h"
 
 #define FB_COLS 80
 #define FB_ROWS 25
+
+// Simple wrapper to print a string on framebuffer, line by line.
+static void fb_puts(const char *str, uint8_t fg, uint8_t bg) {
+    static uint8_t row = 0, col = 0;
+    for (size_t i = 0; str[i] != '\0'; i++) {
+        if (str[i] == '\n') {
+            row++;
+            col = 0;
+            continue;
+        }
+        framebuffer_write(row, col, str[i], fg, bg);
+        col++;
+        if (col >= 80) {
+            col = 0;
+            row++;
+        }
+        if (row >= 25) {
+            framebuffer_clear();
+            row = 0;
+        }
+    }
+    framebuffer_set_cursor(row, col);
+}
+
+void fs_test_crud(void) {
+    fb_puts("Running EXT2 CRUD test...\n", 0xF, 0x0);
+
+    struct EXT2DriverRequest req;
+
+    req.parent_inode = 1;
+    req.buffer_size = 0;
+    req.buf = NULL;
+    req.name = "test";
+    req.name_len = 4;
+    req.is_directory = true;
+    if (write(&req) == 0) fb_puts("Created dir /test\n", 0xF, 0x0);
+    else fb_puts("Create /test failed\n", 0xF, 0x0);
+
+    char filedata[] = "Hello, OS world!";
+    struct EXT2DriverRequest file_req;
+    file_req.parent_inode = 2;
+    file_req.buf = filedata;
+    file_req.buffer_size = (uint32_t)strlen(filedata);
+    file_req.name = "hello.txt";
+    file_req.name_len = 9;
+    file_req.is_directory = false;
+    if (write(&file_req) == 0) fb_puts("Created /test/hello.txt\n", 0xF, 0x0);
+    else fb_puts("Create file failed\n", 0xF, 0x0);
+
+    char out[64]; memset(out, 0, sizeof(out));
+    struct EXT2DriverRequest r = {
+        .buf = out,
+        .name = "hello.txt",
+        .name_len = 9,
+        .parent_inode = file_req.parent_inode,
+        .buffer_size = sizeof(out),
+        .is_directory = false
+    };
+    if (read(r) == 0) {
+        fb_puts("Read: ", 0xF, 0x0);
+        fb_puts(out, 0xF, 0x0);
+        fb_puts("\n", 0xF, 0x0);
+    } else fb_puts("Read failed\n", 0xF, 0x0);
+
+    struct EXT2DriverRequest delf = {
+        .name = "hello.txt", .name_len = 9, .parent_inode = file_req.parent_inode, .is_directory = false
+    };
+    if (delete(delf) == 0) fb_puts("Deleted file\n", 0xF, 0x0);
+    else fb_puts("Delete file failed\n", 0xF, 0x0);
+
+    struct EXT2DriverRequest deldir = {
+        .name = "test", .name_len = 4, .parent_inode = 1, .is_directory = true
+    };
+    if (delete(deldir) == 0) fb_puts("Deleted dir /test\n", 0xF, 0x0);
+    else fb_puts("Delete dir failed\n", 0xF, 0x0);
+
+    fb_puts("CRUD test finished\n", 0xF, 0x0);
+}
 
 void kernel_setup(void) {
 
@@ -26,11 +105,12 @@ void kernel_setup(void) {
     struct BlockBuffer b;
     for (int i = 0; i < 512; i++) b.buf[i] = i % 16;
     write_blocks(&b, 17, 1);
-    void paging_self_test(void);
-    paging_self_test();
-    while (true);
-}
+    initialize_filesystem_ext2();
+    fs_test_crud();
 
+    while (true);
+
+}
 
 
 // void kernel_setup(void) {
@@ -79,9 +159,6 @@ void kernel_setup(void) {
 //     while (true);
 // }
 
-
-
-
 // ===== PAGING TEST =====
 // void display_text(const char *s, int *row, int *col) {
 //     if (!s || !row || !col) return;
@@ -113,6 +190,7 @@ void kernel_setup(void) {
 //     *row = r;
 //     *col = c;
 // }
+
 // /* TESTING PAGING ------------------------------------------------------
 //  * Small, non-invasive paging self-test. Attempts to allocate and free a
 //  * user page using the paging API and prints simple pass/fail messages.

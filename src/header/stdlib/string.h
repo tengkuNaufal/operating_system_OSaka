@@ -52,4 +52,12 @@ int memcmp(const void *s1, const void *s2, size_t n);
 */
 void *memmove(void *dest, const void *src, size_t n);
 
+/**
+ * C standard strlen
+ * 
+ * @param s Pointer to null-terminated string
+ * @return Length of string (excluding null terminator)
+*/
+size_t strlen(const char *s);
+
 #endif
