@@ -10,9 +10,88 @@
 #include "header/driver/keyboard.h"
 #include "header/driver/disk.h"
 #include "header/memory/paging.h"
+#include "header/filesystem/ext2.h"
 
 #define FB_COLS 80
 #define FB_ROWS 25
+
+// Simple wrapper to print a string on framebuffer, line by line.
+static void fb_puts(const char *str, uint8_t fg, uint8_t bg) {
+    static uint8_t row = 0, col = 0;
+    for (size_t i = 0; str[i] != '\0'; i++) {
+        if (str[i] == '\n') {
+            row++;
+            col = 0;
+            continue;
+        }
+        framebuffer_write(row, col, str[i], fg, bg);
+        col++;
+        if (col >= 80) {
+            col = 0;
+            row++;
+        }
+        if (row >= 25) {
+            framebuffer_clear();
+            row = 0;
+        }
+    }
+    framebuffer_set_cursor(row, col);
+}
+
+void fs_test_crud(void) {
+    fb_puts("Running EXT2 CRUD test...\n", 0xF, 0x0);
+
+    struct EXT2DriverRequest req;
+
+    req.parent_inode = 1;
+    req.buffer_size = 0;
+    req.buf = NULL;
+    req.name = "test";
+    req.name_len = 4;
+    req.is_directory = true;
+    if (write(&req) == 0) fb_puts("Created dir /test\n", 0xF, 0x0);
+    else fb_puts("Create /test failed\n", 0xF, 0x0);
+
+    char filedata[] = "Hello, OS world!";
+    struct EXT2DriverRequest file_req;
+    file_req.parent_inode = 2;
+    file_req.buf = filedata;
+    file_req.buffer_size = (uint32_t)strlen(filedata);
+    file_req.name = "hello.txt";
+    file_req.name_len = 9;
+    file_req.is_directory = false;
+    if (write(&file_req) == 0) fb_puts("Created /test/hello.txt\n", 0xF, 0x0);
+    else fb_puts("Create file failed\n", 0xF, 0x0);
+
+    char out[64]; memset(out, 0, sizeof(out));
+    struct EXT2DriverRequest r = {
+        .buf = out,
+        .name = "hello.txt",
+        .name_len = 9,
+        .parent_inode = file_req.parent_inode,
+        .buffer_size = sizeof(out),
+        .is_directory = false
+    };
+    if (read(r) == 0) {
+        fb_puts("Read: ", 0xF, 0x0);
+        fb_puts(out, 0xF, 0x0);
+        fb_puts("\n", 0xF, 0x0);
+    } else fb_puts("Read failed\n", 0xF, 0x0);
+
+    struct EXT2DriverRequest delf = {
+        .name = "hello.txt", .name_len = 9, .parent_inode = file_req.parent_inode, .is_directory = false
+    };
+    if (delete(delf) == 0) fb_puts("Deleted file\n", 0xF, 0x0);
+    else fb_puts("Delete file failed\n", 0xF, 0x0);
+
+    struct EXT2DriverRequest deldir = {
+        .name = "test", .name_len = 4, .parent_inode = 1, .is_directory = true
+    };
+    if (delete(deldir) == 0) fb_puts("Deleted dir /test\n", 0xF, 0x0);
+    else fb_puts("Delete dir failed\n", 0xF, 0x0);
+
+    fb_puts("CRUD test finished\n", 0xF, 0x0);
+}
 
 void kernel_setup(void) {
 
@@ -22,6 +101,12 @@ void kernel_setup(void) {
     initialize_idt();
     framebuffer_clear();
     framebuffer_set_cursor(0, 0);
+
+    struct BlockBuffer b;
+    for (int i = 0; i < 512; i++) b.buf[i] = i % 16;
+    write_blocks(&b, 17, 1);
+    initialize_filesystem_ext2();
+    fs_test_crud();
 
     int row = 0, col = 0;
     keyboard_state_activate();
@@ -65,8 +150,8 @@ void kernel_setup(void) {
             }
         }
     }
-}
 
+}
 
 
 // void kernel_setup(void) {
@@ -113,4 +198,227 @@ void kernel_setup(void) {
 //     framebuffer_write(3, 11, '!', 0, 0xF);
 //     framebuffer_set_cursor(3, 10);
 //     while (true);
+// }
+
+// ===== PAGING TEST =====
+// void display_text(const char *s, int *row, int *col) {
+//     if (!s || !row || !col) return;
+//     int r = *row;
+//     int c = *col;
+//     for (const char *p = s; *p; ++p) {
+//         char ch = *p;
+//         if (ch == '\n') {
+//             r++;
+//             c = 0;
+//             if (r >= FB_ROWS) {
+//                 framebuffer_clear();
+//                 r = 0;
+//             }
+//             continue;
+//         }
+//         framebuffer_write(r, c, ch, 0xF, 0x0);
+//         c++;
+//         if (c >= FB_COLS) {
+//             c = 0;
+//             r++;
+//             if (r >= FB_ROWS) {
+//                 framebuffer_clear();
+//                 r = 0;
+//             }
+//         }
+//     }
+//     framebuffer_set_cursor(r, c);
+//     *row = r;
+//     *col = c;
+// }
+
+// /* TESTING PAGING ------------------------------------------------------
+//  * Small, non-invasive paging self-test. Attempts to allocate and free a
+//  * user page using the paging API and prints simple pass/fail messages.
+//  * It does not touch the mapped memory so it won't crash if paging is not
+//  * enabled yet; it only verifies the allocator + page-directory updates.
+//  */
+// void paging_self_test(void) {
+//     int row = 2, col = 0;
+//     display_text("TESTING PAGING\n", &row, &col);
+
+//     void *test_vaddr = (void*)0x40000000; /* 1GB mark, example user area */
+
+//     bool ok = paging_allocate_user_page_frame(&_paging_kernel_page_directory, test_vaddr);
+//     if (ok) {
+//         display_text("paging_allocate_user_page_frame: OK\n", &row, &col);
+//         bool freed = paging_free_user_page_frame(&_paging_kernel_page_directory, test_vaddr);
+//         if (freed) {
+//             display_text("paging_free_user_page_frame: OK\n", &row, &col);
+//         } else {
+//             display_text("paging_free_user_page_frame: FAIL\n", &row, &col);
+//         }
+//     } else {
+//         display_text("paging_allocate_user_page_frame: FAIL\n", &row, &col);
+//     }
+
+//     /* Step 1: Read/write through mapping (guarded) */
+//     uint32_t cr0;
+//     asm volatile("mov %%cr0, %0" : "=r"(cr0));
+//     if (cr0 & 0x80000000) { /* PG bit set -> paging enabled */
+//         display_text("Paging enabled - performing RW test\n", &row, &col);
+
+//         /* allocate again for RW test */
+//         if (!paging_allocate_user_page_frame(&_paging_kernel_page_directory, test_vaddr)) {
+//             display_text("RW test alloc: FAIL\n", &row, &col);
+//         } else {
+//             volatile uint32_t *p = (volatile uint32_t *)test_vaddr;
+//             *p = 0xDEADBEEF;
+//             if (*p == 0xDEADBEEF) {
+//                 display_text("RW test: OK\n", &row, &col);
+//             } else {
+//                 display_text("RW test: FAIL (value mismatch)\n", &row, &col);
+//             }
+//             /* cleanup */
+//             paging_free_user_page_frame(&_paging_kernel_page_directory, test_vaddr);
+//         }
+//     } else {
+//         display_text("Paging not enabled - skipping RW test\n", &row, &col);
+//     }
+
+//     /* Remap + TLB check */
+//     display_text("Remap + TLB check\n", &row, &col);
+//     void *V = test_vaddr;
+//     void *T = (void*)0x41000000; /* temp vaddr for getting frame B */
+
+//     /* Allocate V -> A */
+//     if (!paging_allocate_user_page_frame(&_paging_kernel_page_directory, V)) {
+//         display_text("Remap: alloc V failed\n", &row, &col);
+//     } else if (!paging_allocate_user_page_frame(&_paging_kernel_page_directory, T)) {
+//         display_text("Remap: alloc T failed\n", &row, &col);
+//         /* cleanup V */
+//         paging_free_user_page_frame(&_paging_kernel_page_directory, V);
+//     } else {
+//         /* write distinct values */
+//         volatile uint32_t *pv = (volatile uint32_t *)V;
+//         volatile uint32_t *pt = (volatile uint32_t *)T;
+//         *pv = 0xAAAAAAAA; /* A marker */
+//         *pt = 0xBBBBBBBB; /* B marker */
+
+//         /* Now remap V to frame of T (frame B) */
+//         /* get physical base for T */
+//         uint32_t pd_index_t = ((uint32_t)T >> 22) & 0x3FF;
+//         volatile struct PageDirectoryEntry *pde_t =
+//             &_paging_kernel_page_directory.table[pd_index_t];
+//         uint32_t frame_index_b = (uint32_t)pde_t->lower_address;
+
+//         uintptr_t phys_b_addr = (uintptr_t)frame_index_b * (uintptr_t)PAGE_FRAME_SIZE;
+//         void *phys_b = (void*)(uintptr_t)phys_b_addr;
+
+//         /* Prepare flag for 4MB mapping (user RW) */
+//         struct PageDirectoryEntryFlag flag = {0};
+//         flag.present_bit = 1;
+//         flag.write_bit = 1;
+//         flag.user_bit = 1;
+//         flag.use_pagesize_4_mb = 1;
+
+//         update_page_directory_entry(&_paging_kernel_page_directory, phys_b, V, flag);
+
+//         /* After remap, read V - should see B marker if invlpg worked */
+//         if (*pv == 0xBBBBBBBB) {
+//             display_text("Remap+TLB: OK\n", &row, &col);
+//         } else {
+//             display_text("Remap+TLB: FAIL\n", &row, &col);
+//         }
+
+//         /* cleanup */
+//         paging_free_user_page_frame(&_paging_kernel_page_directory, V);
+//         paging_free_user_page_frame(&_paging_kernel_page_directory, T);
+//     }
+
+//     /* Page-fault validation (guarded by macro) */
+// #ifdef PAGING_SELFTEST_PAGEFAULT
+//     display_text("Page-fault validation (will trigger PF)\n", &row, &col);
+//     /* allocate and free, then access to trigger PF */
+//     if (paging_allocate_user_page_frame(&_paging_kernel_page_directory, V)) {
+//         paging_free_user_page_frame(&_paging_kernel_page_directory, V);
+//         volatile uint32_t val = *((volatile uint32_t*)V); /* expected to PF when accessed */
+//         (void)val; /* silence unused */
+//     } else {
+//         display_text("PF test alloc failed\n", &row, &col);
+//     }
+// #else
+//     display_text("Page-fault validation: SKIPPED (macro disabled)\n", &row, &col);
+// #endif
+
+//     /* CR3 / PDE inspection */
+//     display_text("CR3 / PDE inspection\n", &row, &col);
+//     uint32_t cr3;
+//     asm volatile("mov %%cr3, %0" : "=r"(cr3));
+//     char hexbuf[12];
+//     /* sprint hex */
+//     static const char hexchars[] = "0123456789ABCDEF";
+//     hexbuf[0] = '0'; hexbuf[1] = 'x';
+//     for (int i = 0; i < 8; i++) {
+//         hexbuf[2 + i] = hexchars[(cr3 >> ((7 - i) * 4)) & 0xF];
+//     }
+//     hexbuf[10] = '\0';
+//     display_text(hexbuf, &row, &col);
+//     display_text("\n", &row, &col);
+
+//     /* Dump PDE bits for test_vaddr */
+//     uint32_t pd_index = ((uint32_t)test_vaddr >> 22) & 0x3FF;
+//     uint32_t rawval = *((uint32_t *)&_paging_kernel_page_directory.table[pd_index]);
+//     /* format rawval hex */
+//     for (int i = 0; i < 8; i++) {
+//         hexbuf[2 + i] = hexchars[(rawval >> ((7 - i) * 4)) & 0xF];
+//     }
+//     display_text("PDE raw: ", &row, &col);
+//     display_text(hexbuf, &row, &col);
+//     display_text("\n", &row, &col);
+
+//     /* Edge cases */
+//     display_text("Edge cases\n", &row, &col);
+//     /* double-alloc same vaddr should fail */
+//     bool first = paging_allocate_user_page_frame(&_paging_kernel_page_directory, V);
+//     bool second = paging_allocate_user_page_frame(&_paging_kernel_page_directory, V);
+//     if (first && !second) display_text("double-alloc: OK\n", &row, &col);
+//     else display_text("double-alloc: FAIL\n", &row, &col);
+//     if (first) paging_free_user_page_frame(&_paging_kernel_page_directory, V);
+
+//     /* freeing unmapped vaddr should fail */
+//     bool free_unmapped = paging_free_user_page_frame(&_paging_kernel_page_directory, (void*)0x42000000);
+//     if (!free_unmapped) display_text("free-unmapped: OK\n", &row, &col);
+//     else display_text("free-unmapped: FAIL\n", &row, &col);
+
+//     /* allocate until frames exhausted (limited) */
+//     display_text("allocate-until-exhaust: starting\n", &row, &col);
+//     #define MAX_TEST_ALLOCS 64
+//     void *allocs[MAX_TEST_ALLOCS];
+//     int alloc_count = 0;
+//     for (int i = 0; i < MAX_TEST_ALLOCS; i++) {
+//         void *va = (void*)(0x43000000 + i * 0x400000);
+//         if (paging_allocate_user_page_frame(&_paging_kernel_page_directory, va)) {
+//             allocs[alloc_count++] = va;
+//         } else {
+//             break;
+//         }
+//     }
+//     if (alloc_count > 0) {
+//         display_text("allocate-until-exhaust: stopped after ", &row, &col);
+//         /* print count number roughly */
+//         char buf[8];
+//         int n = alloc_count;
+//         int pos = 0;
+//         if (n == 0) buf[pos++] = '0';
+//         else {
+//             char rev[8]; int rp = 0;
+//             while (n > 0 && rp < 7) { rev[rp++] = '0' + (n % 10); n /= 10; }
+//             while (rp--) buf[pos++] = rev[rp];
+//         }
+//         buf[pos] = '\0';
+//         display_text(buf, &row, &col);
+//         display_text("\n", &row, &col);
+//     } else {
+//         display_text("allocate-until-exhaust: none allocated\n", &row, &col);
+//     }
+//     /* cleanup allocations */
+//     for (int i = 0; i < alloc_count; i++) {
+//         paging_free_user_page_frame(&_paging_kernel_page_directory, allocs[i]);
+//     }
 // }
