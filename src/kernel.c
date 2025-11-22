@@ -8,6 +8,11 @@
 #include "header/cpu/idt.h"
 #include "header/cpu/interrupt.h"
 #include "header/driver/keyboard.h"
+#include "header/driver/disk.h"
+#include "header/memory/paging.h"
+
+#define FB_COLS 80
+#define FB_ROWS 25
 
 void kernel_setup(void) {
     load_gdt(&_gdt_gdtr);
@@ -23,14 +28,40 @@ void kernel_setup(void) {
         char c;
         get_keyboard_buffer(&c);
         if (c) {
-            framebuffer_write(row, col, c, 0, 0xF);
-            if (col >= 80) {
+            if (c == '\b') {
+                // Handle backspace: move cursor back and erase character
+                if (col > 0) {
+                    --col;
+                } else if (row > 0) {
+                    --row;
+                    col = FB_COLS - 1;
+                }
+                framebuffer_write(row, col, ' ', 0xF, 0);
+                framebuffer_set_cursor(row, col);
+            } else if (c == '\n') {
+                // Handle enter: move to next line
                 ++row;
                 col = 0;
+                if (row >= FB_ROWS) {
+                    framebuffer_clear();
+                    row = 0;
+                }
+                framebuffer_set_cursor(row, col);
             } else {
-                ++col;
+                // Handle normal characters
+                framebuffer_write(row, col, c, 0xF, 0);
+                if (col >= FB_COLS - 1) {
+                    ++row;
+                    col = 0;
+                    if (row >= FB_ROWS) {
+                        framebuffer_clear();
+                        row = 0;
+                    }
+                } else {
+                    ++col;
+                }
+                framebuffer_set_cursor(row, col);
             }
-           framebuffer_set_cursor(row, col);
         }
     }
 }
@@ -54,8 +85,3 @@ void kernel_setup(void) {
 //     framebuffer_set_cursor(3, 10);
 //     while (true);
 // }
-
-
-
-
-

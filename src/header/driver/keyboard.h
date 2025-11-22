@@ -28,11 +28,15 @@ extern const char keyboard_scancode_1_to_ascii_map[256];
  * @param read_extended_mode Optional, can be used for signaling next read is extended scancode (ex. arrow keys)
  * @param keyboard_input_on  Indicate whether keyboard ISR is activated or not
  * @param keyboard_buffer    Storing keyboard input values in ASCII
+ * @param left_shift         Indicate whether left shift key is pressed
+ * @param right_shift        Indicate whether right shift key is pressed
  */
 struct KeyboardDriverState {
     bool read_extended_mode;
     bool keyboard_input_on;
     char keyboard_buffer;
+    bool left_shift;
+    bool right_shift;
 } __attribute((packed));
 
 
