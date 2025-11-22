@@ -15,6 +15,50 @@
 #define FB_COLS 80
 #define FB_ROWS 25
 
+void kernel_setup(void) {
+    load_gdt(&_gdt_gdtr);
+    pic_remap();
+    initialize_idt();
+    activate_keyboard_interrupt();
+    framebuffer_clear();
+    framebuffer_set_cursor(0, 0);
+    initialize_filesystem_ext2();
+    gdt_install_tss();
+    set_tss_register();
+
+    // Allocate first 4 MiB virtual memory for code
+    paging_allocate_user_page_frame(&_paging_kernel_page_directory, (uint8_t*) 0);
+    
+    // Allocate second 4 MiB page for stack (at 0x400000)
+    // This is needed because stack is at 0x3FFFFC and may access 0x400000
+    paging_allocate_user_page_frame(&_paging_kernel_page_directory, (uint8_t*) 0x400000);
+
+    // Load shell into memory
+    // Root directory inode is 1 (created in create_ext2)
+    struct EXT2DriverRequest request = {
+        .buf                   = (uint8_t*) 0,
+        .name                  = "shell",
+        .parent_inode          = 1,  // Root directory (inode 1)
+        .buffer_size           = 0x100000,
+        .name_len              = 5,
+        .is_directory          = false,
+    };
+    int8_t read_result = read(request);
+    if (read_result != 0) {
+        // Read failed - halt
+        while (true);
+    }
+
+    // Set TSS $esp pointer and jump into shell
+    set_tss_kernel_current_stack();
+    kernel_execute_user_program((uint8_t*) 0);
+
+    while (true);
+}
+
+
+
+
 // // Simple wrapper to print a string on framebuffer, line by line.
 // static void fb_puts(const char *str, uint8_t fg, uint8_t bg) {
 //     static uint8_t row = 0, col = 0;
@@ -215,24 +259,7 @@
 
 // }
 
-void kernel_setup(void) {
-    // Initialize core OS components
-    load_gdt(&_gdt_gdtr);
-    pic_remap();
-    initialize_idt();
-    activate_keyboard_interrupt();
-    framebuffer_clear();
-    framebuffer_set_cursor(0, 0);
-    
-    // Activate keyboard input
-    keyboard_state_activate();
-    
-    // Main loop: handle keyboard input
-    int row = 0, col = 0;
-    while (true) {
-        handle_keyboard_input(&row, &col);
-    }
-}
+
 
 // void kernel_setup(void) {
 //     load_gdt(&_gdt_gdtr);

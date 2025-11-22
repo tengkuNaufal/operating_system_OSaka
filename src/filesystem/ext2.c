@@ -128,7 +128,7 @@ void create_ext2(void) {
     struct EXT2Inode root_inode;
     memset(&root_inode, 0, sizeof(root_inode));
     root_inode.i_mode = EXT2_S_IFDIR;
-    root_inode.i_size = 0;
+    root_inode.i_size = BLOCK_SIZE;  // Root directory uses one block
     root_inode.i_blocks = 1;
     
     /* Allocate a block for root directory (use block 3 + INODES_TABLE_BLOCK_COUNT) */

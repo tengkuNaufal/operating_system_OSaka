@@ -71,7 +71,61 @@ void main_interrupt_handler(struct InterruptFrame frame) {
         case 11: // Segment Not Present
         case 12: // Stack-Segment Fault
         case 13: // General Protection Fault
-        case 14: // Page Fault
+        case 14: { // Page Fault
+            uint32_t faulting_address;
+            __asm__ volatile("mov %%cr2, %0" : "=r"(faulting_address));
+            framebuffer_clear();
+            framebuffer_write(0, 1, 'E', 0, 0x4);
+            framebuffer_write(0, 2, 'x', 0, 0x4);
+            framebuffer_write(0, 3, 'c', 0, 0x4);
+            framebuffer_write(0, 4, 'p', 0, 0x4);
+            framebuffer_write(0, 5, ':', 0, 0x4);
+            framebuffer_write(0, 7, (frame.int_number / 10) + '0', 0, 0x4);
+            framebuffer_write(0, 8, (frame.int_number % 10) + '0', 0, 0x4);
+            framebuffer_write(0, 10, ' ', 0, 0x4);
+            framebuffer_write(0, 11, 'P', 0, 0x4);
+            framebuffer_write(0, 12, ' ', 0, 0x4);
+            // Display faulting address in hex
+            for (int i = 0; i < 8; i++) {
+                uint8_t nibble = (faulting_address >> ((7 - i) * 4)) & 0xF;
+                char hex_char = (nibble < 10) ? ('0' + nibble) : ('A' + nibble - 10);
+                framebuffer_write(0, 13 + i, hex_char, 0, 0x4);
+            }
+            // Show EIP (where fault occurred)
+            framebuffer_write(1, 0, 'E', 0, 0xE);
+            framebuffer_write(1, 1, 'I', 0, 0xE);
+            framebuffer_write(1, 2, 'P', 0, 0xE);
+            framebuffer_write(1, 3, ':', 0, 0xE);
+            framebuffer_write(1, 4, ' ', 0, 0xE);
+            for (int i = 0; i < 8; i++) {
+                uint8_t nibble = (frame.int_stack.eip >> ((7 - i) * 4)) & 0xF;
+                char hex_char = (nibble < 10) ? ('0' + nibble) : ('A' + nibble - 10);
+                framebuffer_write(1, 5 + i, hex_char, 0, 0xE);
+            }
+            // Show ESP (stack pointer)
+            framebuffer_write(2, 0, 'E', 0, 0xE);
+            framebuffer_write(2, 1, 'S', 0, 0xE);
+            framebuffer_write(2, 2, 'P', 0, 0xE);
+            framebuffer_write(2, 3, ':', 0, 0xE);
+            framebuffer_write(2, 4, ' ', 0, 0xE);
+            for (int i = 0; i < 8; i++) {
+                uint8_t nibble = (frame.cpu.stack.esp >> ((7 - i) * 4)) & 0xF;
+                char hex_char = (nibble < 10) ? ('0' + nibble) : ('A' + nibble - 10);
+                framebuffer_write(2, 5 + i, hex_char, 0, 0xE);
+            }
+            // Show CS (code segment - tells us user/kernel mode)
+            framebuffer_write(3, 0, 'C', 0, 0xE);
+            framebuffer_write(3, 1, 'S', 0, 0xE);
+            framebuffer_write(3, 2, ':', 0, 0xE);
+            framebuffer_write(3, 3, ' ', 0, 0xE);
+            for (int i = 0; i < 4; i++) {
+                uint8_t nibble = (frame.int_stack.cs >> ((3 - i) * 4)) & 0xF;
+                char hex_char = (nibble < 10) ? ('0' + nibble) : ('A' + nibble - 10);
+                framebuffer_write(3, 4 + i, hex_char, 0, 0xE);
+            }
+            while (1) { __asm__("hlt"); }
+            break;
+        }
         case 16: // x87 Floating-Point Exception
         case 17: // Alignment Check
         case 18: // Machine Check
@@ -125,10 +179,37 @@ void main_interrupt_handler(struct InterruptFrame frame) {
 
         /* === Default === */
         default:
-            // Interrupt tidak dikenal
-            framebuffer_write(0, 0, '?', 0, 0xC);
-            framebuffer_write(0, 2, (frame.int_number / 10) + '0', 0, 0xC);
-            framebuffer_write(0, 3, (frame.int_number % 10) + '0', 0, 0xC);
+            // Interrupt tidak dikenal - show exception number and EIP
+            framebuffer_clear();
+            framebuffer_write(0, 0, 'E', 0, 0x4);
+            framebuffer_write(0, 1, 'x', 0, 0x4);
+            framebuffer_write(0, 2, 'c', 0, 0x4);
+            framebuffer_write(0, 3, 'p', 0, 0x4);
+            framebuffer_write(0, 4, ':', 0, 0x4);
+            framebuffer_write(0, 6, (frame.int_number / 10) + '0', 0, 0x4);
+            framebuffer_write(0, 7, (frame.int_number % 10) + '0', 0, 0x4);
+            // Show EIP (where exception occurred)
+            framebuffer_write(1, 0, 'E', 0, 0xE);
+            framebuffer_write(1, 1, 'I', 0, 0xE);
+            framebuffer_write(1, 2, 'P', 0, 0xE);
+            framebuffer_write(1, 3, ':', 0, 0xE);
+            framebuffer_write(1, 4, ' ', 0, 0xE);
+            for (int i = 0; i < 8; i++) {
+                uint8_t nibble = (frame.int_stack.eip >> ((7 - i) * 4)) & 0xF;
+                char hex_char = (nibble < 10) ? ('0' + nibble) : ('A' + nibble - 10);
+                framebuffer_write(1, 5 + i, hex_char, 0, 0xE);
+            }
+            // Show CS to check if we're in user mode (0x1B = user code segment)
+            framebuffer_write(2, 0, 'C', 0, 0xE);
+            framebuffer_write(2, 1, 'S', 0, 0xE);
+            framebuffer_write(2, 2, ':', 0, 0xE);
+            framebuffer_write(2, 3, ' ', 0, 0xE);
+            for (int i = 0; i < 4; i++) {
+                uint8_t nibble = (frame.int_stack.cs >> ((3 - i) * 4)) & 0xF;
+                char hex_char = (nibble < 10) ? ('0' + nibble) : ('A' + nibble - 10);
+                framebuffer_write(2, 4 + i, hex_char, 0, 0xE);
+            }
+            while (1) { __asm__("hlt"); }
             break;
     }
 
