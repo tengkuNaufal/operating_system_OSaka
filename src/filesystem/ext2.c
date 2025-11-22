@@ -123,6 +123,50 @@ void create_ext2(void) {
     memset(block_buf.buf, 0, BLOCK_SIZE);
     memcpy(block_buf.buf, &bgd_table, sizeof(bgd_table));
     write_blocks(&block_buf, 2, 1);
+
+    /* Create root inode (inode 1) as a directory */
+    struct EXT2Inode root_inode;
+    memset(&root_inode, 0, sizeof(root_inode));
+    root_inode.i_mode = EXT2_S_IFDIR;
+    root_inode.i_size = 0;
+    root_inode.i_blocks = 1;
+    
+    /* Allocate a block for root directory (use block 3 + INODES_TABLE_BLOCK_COUNT) */
+    uint32_t root_dir_block = 3 + INODES_TABLE_BLOCK_COUNT;
+    root_inode.i_block[0] = root_dir_block;
+    
+    /* Initialize root directory with '.' and '..' entries */
+    memset(block_buf.buf, 0, BLOCK_SIZE);
+    struct EXT2DirectoryEntry *e = (struct EXT2DirectoryEntry *)block_buf.buf;
+    e->inode = 1;
+    e->rec_len = get_entry_record_len(1);
+    e->name_len = 1;
+    e->file_type = EXT2_FT_DIR;
+    get_entry_name(e)[0] = '.';
+    
+    uint32_t off = e->rec_len;
+    struct EXT2DirectoryEntry *e2 = get_directory_entry(block_buf.buf, off);
+    e2->inode = 1; /* root's parent is itself */
+    e2->rec_len = BLOCK_SIZE - off;
+    e2->name_len = 2;
+    e2->file_type = EXT2_FT_DIR;
+    get_entry_name(e2)[0] = '.';
+    get_entry_name(e2)[1] = '.';
+    
+    /* Write root directory block */
+    write_blocks(&block_buf, root_dir_block, 1);
+    
+    /* Write root inode to inode table (inode 1 is at index 0 in group 0) */
+    uint32_t inode_table_block = 3; /* Start after superblock (1) and BGD (2) */
+    uint32_t local = inode_to_local(1); /* Should be 0 for inode 1 */
+    uint32_t inode_size = sizeof(struct EXT2Inode);
+    uint32_t inodes_per_block = BLOCK_SIZE / inode_size;
+    uint32_t block_offset = local / inodes_per_block;
+    uint32_t offset_in_block = (local % inodes_per_block) * inode_size;
+    
+    read_blocks(&block_buf, inode_table_block + block_offset, 1);
+    memcpy((uint8_t*)block_buf.buf + offset_in_block, &root_inode, sizeof(root_inode));
+    write_blocks(&block_buf, inode_table_block + block_offset, 1);
 }
 
 void initialize_filesystem_ext2(void) {
@@ -183,7 +227,7 @@ void write_inode(uint32_t inode, struct EXT2Inode *node) {
 /* ----------------- directory & entry helpers ----------------- */
 
 /* find_entry_in_dir: search by name in parent's direct blocks (naive) */
-static uint32_t find_entry_in_dir(struct EXT2Inode *parent_node, const char *name, uint16_t name_len, uint32_t *out_entry_offset) {
+uint32_t find_entry_in_dir(struct EXT2Inode *parent_node, const char *name, uint16_t name_len, uint32_t *out_entry_offset) {
     if (!parent_node) return 0;
     for (int i = 0; i < 12; ++i) {
         uint32_t b = parent_node->i_block[i];
@@ -610,10 +654,12 @@ int8_t write(struct EXT2DriverRequest *request) {
                 off += e->rec_len;
             }
             if (!appended && last) {
-                uint32_t used = (uint32_t)off + get_entry_record_len(last->name_len);
+                /* off already points past the last entry, so used is just off */
+                uint32_t used = off;
                 uint32_t free = BLOCK_SIZE - used;
                 uint16_t need = get_entry_record_len(request->name_len);
                 if (free >= need) {
+                    /* Update last entry's rec_len to its actual size */
                     last->rec_len = get_entry_record_len(last->name_len);
                     uint32_t newoff = used;
                     struct EXT2DirectoryEntry *ne = get_directory_entry(buf.buf, newoff);

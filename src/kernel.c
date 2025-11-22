@@ -38,6 +38,48 @@ static void fb_puts(const char *str, uint8_t fg, uint8_t bg) {
     framebuffer_set_cursor(row, col);
 }
 
+void fs_test_hello_world(void) {
+    fb_puts("Testing: Write 'hello world' to disk...\n", 0xF, 0x0);
+    
+    /* Write "hello world" to a file in root directory */
+    char hello_data[] = "hello world";
+    struct EXT2DriverRequest hello_req = {
+        .parent_inode = 1,  /* Root directory */
+        .buf = hello_data,
+        .buffer_size = (uint32_t)strlen(hello_data),
+        .name = "hello.txt",
+        .name_len = 9,  /* "hello.txt" = 9 characters */
+        .is_directory = false
+    };
+    
+    if (write(&hello_req) == 0) {
+        fb_puts("Successfully wrote 'hello world' to /hello.txt\n", 0xF, 0x0);
+        
+        /* Read it back to verify */
+        char read_buffer[64];
+        memset(read_buffer, 0, sizeof(read_buffer));
+        struct EXT2DriverRequest read_req = {
+            .buf = read_buffer,
+            .name = "hello.txt",
+            .name_len = 9,
+            .parent_inode = 1,
+            .buffer_size = sizeof(read_buffer),
+            .is_directory = false
+        };
+        
+        if (read(read_req) == 0) {
+            fb_puts("Read back: ", 0xF, 0x0);
+            fb_puts(read_buffer, 0xF, 0x0);
+            fb_puts("\n", 0xF, 0x0);
+            fb_puts("SUCCESS: File written and read correctly!\n", 0xE, 0x0);
+        } else {
+            fb_puts("ERROR: Failed to read back the file\n", 0xC, 0x0);
+        }
+    } else {
+        fb_puts("ERROR: Failed to write 'hello world' to disk\n", 0xC, 0x0);
+    }
+}
+
 void fs_test_crud(void) {
     fb_puts("Running EXT2 CRUD test...\n", 0xF, 0x0);
 
@@ -49,12 +91,27 @@ void fs_test_crud(void) {
     req.name = "test";
     req.name_len = 4;
     req.is_directory = true;
-    if (write(&req) == 0) fb_puts("Created dir /test\n", 0xF, 0x0);
-    else fb_puts("Create /test failed\n", 0xF, 0x0);
+    int8_t write_result = write(&req);
+    if (write_result == 0) {
+        fb_puts("Created dir /test\n", 0xF, 0x0);
+    } else {
+        fb_puts("Create /test failed\n", 0xF, 0x0);
+        return;
+    }
+
+    /* Find the inode of the created "test" directory */
+    /* Re-read root inode to get the latest version from disk */
+    struct EXT2Inode root_node;
+    read_inode(1, &root_node);
+    uint32_t test_inode = find_entry_in_dir(&root_node, "test", 4, NULL);
+    if (test_inode == 0) {
+        fb_puts("Failed to find /test inode\n", 0xF, 0x0);
+        return;
+    }
 
     char filedata[] = "Hello, OS world!";
     struct EXT2DriverRequest file_req;
-    file_req.parent_inode = 2;
+    file_req.parent_inode = test_inode;
     file_req.buf = filedata;
     file_req.buffer_size = (uint32_t)strlen(filedata);
     file_req.name = "hello.txt";
@@ -106,6 +163,11 @@ void kernel_setup(void) {
     for (int i = 0; i < 512; i++) b.buf[i] = i % 16;
     write_blocks(&b, 17, 1);
     initialize_filesystem_ext2();
+    
+    /* Test writing "hello world" to disk */
+    fs_test_hello_world();
+    
+    /* Run full CRUD test */
     fs_test_crud();
 
     int row = 0, col = 0;

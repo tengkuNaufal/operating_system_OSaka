@@ -342,6 +342,23 @@ int8_t delete(struct EXT2DriverRequest request);
 /* =============================== MEMORY ==========================================*/
 
 /**
+ * @brief Read an inode from disk
+ * @param inode The inode number to read
+ * @param out_inode Pointer to store the read inode
+ */
+void read_inode(uint32_t inode, struct EXT2Inode *out_inode);
+
+/**
+ * @brief Find an entry in a directory by name
+ * @param parent_node Pointer to the parent directory inode
+ * @param name The name to search for
+ * @param name_len Length of the name
+ * @param out_entry_offset Optional pointer to store the entry offset
+ * @return The inode number of the found entry, or 0 if not found
+ */
+uint32_t find_entry_in_dir(struct EXT2Inode *parent_node, const char *name, uint16_t name_len, uint32_t *out_entry_offset);
+
+/**
  * @brief get a free inode from the disk, assuming it is always
  * available
  * @return new inode
