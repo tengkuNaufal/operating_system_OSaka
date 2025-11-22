@@ -23,10 +23,33 @@ const char keyboard_scancode_1_to_ascii_map[256] = {
       0,    0,   0,   0,   0,   0,   0,   0,    0,   0,   0,    0,    0,   0,    0,    0,
 };
 
+// Keyboard scancode to ASCII map with Shift key pressed
+const char keyboard_scancode_shift_to_ascii_map[256] = {
+      0, 0x1B, '!', '@', '#', '$', '%', '^',  '&', '*', '(',  ')',  '_', '+', '\b', '\t',
+    'Q',  'W', 'E', 'R', 'T', 'Y', 'U', 'I',  'O', 'P', '{',  '}', '\n',   0,  'A',  'S',
+    'D',  'F', 'G', 'H', 'J', 'K', 'L', ':',  '"', '~',   0,  '|',  'Z', 'X',  'C',  'V',
+    'B',  'N', 'M', '<', '>', '?',   0, '*',    0, ' ',   0,    0,    0,   0,    0,    0,
+      0,    0,   0,   0,   0,   0,   0,   0,    0,   0, '-',    0,    0,   0,  '+',    0,
+      0,    0,   0,   0,   0,   0,   0,   0,    0,   0,   0,    0,    0,   0,    0,    0,
+      0,    0,   0,   0,   0,   0,   0,   0,    0,   0,   0,    0,    0,   0,    0,    0,
+      0,    0,   0,   0,   0,   0,   0,   0,    0,   0,   0,    0,    0,   0,    0,    0,
+
+      0,    0,   0,   0,   0,   0,   0,   0,    0,   0,   0,    0,    0,   0,    0,    0,
+      0,    0,   0,   0,   0,   0,   0,   0,    0,   0,   0,    0,    0,   0,    0,    0,
+      0,    0,   0,   0,   0,   0,   0,   0,    0,   0,   0,    0,    0,   0,    0,    0,
+      0,    0,   0,   0,   0,   0,   0,   0,    0,   0,   0,    0,    0,   0,    0,    0,
+      0,    0,   0,   0,   0,   0,   0,   0,    0,   0,   0,    0,    0,   0,    0,    0,
+      0,    0,   0,   0,   0,   0,   0,   0,    0,   0,   0,    0,    0,   0,    0,    0,
+      0,    0,   0,   0,   0,   0,   0,   0,    0,   0,   0,    0,    0,   0,    0,    0,
+      0,    0,   0,   0,   0,   0,   0,   0,    0,   0,   0,    0,    0,   0,    0,    0,
+};
+
 static struct KeyboardDriverState keyboard_state = {
     .read_extended_mode = false,
     .keyboard_input_on = false,
-    .keyboard_buffer = 0
+    .keyboard_buffer = 0,
+    .left_shift = false,
+    .right_shift = false
 };
 
 void keyboard_state_activate(void) {
@@ -50,7 +73,10 @@ void get_keyboard_buffer(char *buf) {
 
 void keyboard_isr(void) {
     uint8_t scancode = in(KEYBOARD_DATA_PORT);
-    if (scancode == 0) return;
+    if (scancode == 0) {
+        pic_ack(IRQ_KEYBOARD);
+        return;
+    }
 
     // Ignore input if keyboard not active
     if (!keyboard_state.keyboard_input_on) {
@@ -65,8 +91,15 @@ void keyboard_isr(void) {
         return;
     }
 
-    // Handle break code
+    // Handle break code (key release)
     if (scancode & 0x80) {
+        // Check for shift key releases
+        uint8_t key_code = scancode & 0x7F; // Remove break bit
+        if (key_code == 0x2A) {  // Left Shift release
+            keyboard_state.left_shift = false;
+        } else if (key_code == 0x36) {  // Right Shift release
+            keyboard_state.right_shift = false;
+        }
         pic_ack(IRQ_KEYBOARD);
         return;
     }
@@ -85,8 +118,21 @@ void keyboard_isr(void) {
         return;
     }
 
-    // Normal scancode -> ASCII
-    char c = keyboard_scancode_1_to_ascii_map[scancode];
+    // Handle shift key presses
+    if (scancode == 0x2A) {  // Left Shift press
+        keyboard_state.left_shift = true;
+        pic_ack(IRQ_KEYBOARD);
+        return;
+    } else if (scancode == 0x36) {  // Right Shift press
+        keyboard_state.right_shift = true;
+        pic_ack(IRQ_KEYBOARD);
+        return;
+    }
+
+    // Normal scancode -> ASCII (with shift support)
+    bool shift_pressed = keyboard_state.left_shift || keyboard_state.right_shift;
+    char c = shift_pressed ? keyboard_scancode_shift_to_ascii_map[scancode]
+                           : keyboard_scancode_1_to_ascii_map[scancode];
     if (c != 0)
         keyboard_state.keyboard_buffer = c;
 
