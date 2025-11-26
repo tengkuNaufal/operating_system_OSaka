@@ -2,6 +2,10 @@
 #include "header/cpu/portio.h"
 #include "header/stdlib/string.h"
 #include "header/cpu/interrupt.h"
+#include "header/text/framebuffer.h"
+
+#define FB_COLS 80
+#define FB_ROWS 25
 
 const char keyboard_scancode_1_to_ascii_map[256] = {
       0, 0x1B, '1', '2', '3', '4', '5', '6',  '7', '8', '9',  '0',  '-', '=', '\b', '\t',
@@ -137,4 +141,46 @@ void keyboard_isr(void) {
         keyboard_state.keyboard_buffer = c;
 
     pic_ack(IRQ_KEYBOARD);
+}
+
+// Helper function to handle keyboard input with backspace, enter, and shift support
+void handle_keyboard_input(int *row, int *col) {
+    char c;
+    get_keyboard_buffer(&c);
+    
+    if (!c) return;  // No input available
+    
+    if (c == '\b') {
+        // Handle backspace: move cursor back and erase character
+        if (*col > 0) {
+            (*col)--;
+        } else if (*row > 0) {
+            (*row)--;
+            *col = FB_COLS - 1;
+        }
+        framebuffer_write(*row, *col, ' ', 0xF, 0);
+        framebuffer_set_cursor(*row, *col);
+    } else if (c == '\n') {
+        // Handle enter: move to next line
+        (*row)++;
+        *col = 0;
+        if (*row >= FB_ROWS) {
+            framebuffer_clear();
+            *row = 0;
+        }
+        framebuffer_set_cursor(*row, *col);
+    } else {
+        // Handle normal characters (including uppercase from shift)
+        framebuffer_write(*row, *col, c, 0xF, 0);
+        (*col)++;
+        if (*col >= FB_COLS) {
+            (*row)++;
+            *col = 0;
+            if (*row >= FB_ROWS) {
+                framebuffer_clear();
+                *row = 0;
+            }
+        }
+        framebuffer_set_cursor(*row, *col);
+    }
 }

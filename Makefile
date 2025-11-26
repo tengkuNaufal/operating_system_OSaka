@@ -20,7 +20,7 @@ LFLAGS        = -T $(SOURCE_FOLDER)/linker.ld -melf_i386
 
 run: all
 	@qemu-system-i386 -s -drive file=$(OUTPUT_FOLDER)/$(DISK_NAME).bin,format=raw,if=ide,index=0,media=disk -cdrom $(OUTPUT_FOLDER)/$(ISO_NAME).iso
-all: build disk
+all: build insert-shell
 build: iso
 clean:
 	rm -rf *.o *.iso $(OUTPUT_FOLDER)/kernel $(OUTPUT_FOLDER)/$(DISK_NAME).bin
@@ -64,7 +64,9 @@ iso: kernel
 	@rm -r $(OUTPUT_FOLDER)/iso/
 
 disk:
-	@qemu-img create -f raw $(OUTPUT_FOLDER)/$(DISK_NAME).bin 4M
+	@if [ ! -f $(OUTPUT_FOLDER)/$(DISK_NAME).bin ]; then \
+		qemu-img create -f raw $(OUTPUT_FOLDER)/$(DISK_NAME).bin 4M; \
+	fi
 
 # Compile external inserter
 inserter:
@@ -73,5 +75,26 @@ inserter:
 		$(SOURCE_FOLDER)/filesystem/ext2.c \
 		$(SOURCE_FOLDER)/user-mode/external-inserter.c \
 		-o $(OUTPUT_FOLDER)/inserter
+
+# Compile crt0 (user program entry point)
+crt0.o:
+	@$(ASM) $(AFLAGS) $(SOURCE_FOLDER)/crt0.s -o crt0.o
+
+# Compile user shell
+user-shell.o:
+	@$(CC) $(CFLAGS) -fno-pie $(SOURCE_FOLDER)/user-mode/user-shell.c -o user-shell.o
+
+# Link user-shell
+user-shell: crt0.o user-shell.o
+	@$(LIN) -T $(SOURCE_FOLDER)/user-linker.ld -melf_i386 --oformat=binary \
+		crt0.o user-shell.o -o $(OUTPUT_FOLDER)/shell
+	@echo Linking object shell object files and generate flat binary...
+	@size --target=binary $(OUTPUT_FOLDER)/shell
+	@rm -f crt0.o user-shell.o
+
+# Insert shell to disk image
+insert-shell: disk inserter user-shell
+	@echo Inserting shell into root directory...
+	@cd $(OUTPUT_FOLDER); ./inserter shell 1 $(DISK_NAME).bin
 
 

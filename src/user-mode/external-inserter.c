@@ -138,7 +138,8 @@ int main(int argc, char *argv[]) {
         return 1;
     }
     fwrite(image_storage, 4 * 1024 * 1024, 1, fptr);
-    fclose(fptr);
+    fflush(fptr);  // Ensure data is written to OS buffers
+    fclose(fptr);  // fclose() also flushes the stream, ensuring data is written
 
     free(image_storage);
     free(file_buffer);
