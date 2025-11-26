@@ -23,7 +23,7 @@ run: all
 all: build insert-shell
 build: iso
 clean:
-	rm -rf *.o *.iso $(OUTPUT_FOLDER)/kernel $(OUTPUT_FOLDER)/$(DISK_NAME).bin
+	rm -rf *.o *.iso $(OUTPUT_FOLDER)/*.o $(OUTPUT_FOLDER)/kernel $(OUTPUT_FOLDER)/$(DISK_NAME).bin $(OUTPUT_FOLDER)/shell $(OUTPUT_FOLDER)/inserter
 
 
 kernel:

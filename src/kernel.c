@@ -26,11 +26,12 @@ void kernel_setup(void) {
     gdt_install_tss();
     set_tss_register();
 
-    // Allocate first 4 MiB virtual memory for code
+    // Allocate first 4 MiB virtual memory (0x0 - 0x3FFFFF) for user code and data
     paging_allocate_user_page_frame(&_paging_kernel_page_directory, (uint8_t*) 0);
     
-    // Allocate second 4 MiB page for stack (at 0x400000)
-    // This is needed because stack is at 0x3FFFFC and may access 0x400000
+    // Allocate second 4 MiB page (0x400000 - 0x7FFFFF) for future expansion
+    // Note: User stack starts at 0x3FFFFC (top of first 4MB) and grows downward,
+    // so it stays within the first page. This second page is reserved for heap/extra space.
     paging_allocate_user_page_frame(&_paging_kernel_page_directory, (uint8_t*) 0x400000);
 
     // Load shell into memory

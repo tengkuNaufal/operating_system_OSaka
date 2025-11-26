@@ -47,4 +47,10 @@ void framebuffer_set_cursor(uint8_t r, uint8_t c);
  */
 void framebuffer_clear(void);
 
+/**
+ * Scroll the screen up by one line.
+ * Copies all rows up, clears the last row.
+ */
+void framebuffer_scroll(void);
+
 #endif
