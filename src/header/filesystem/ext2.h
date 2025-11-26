@@ -16,7 +16,11 @@
 #define GROUPS_COUNT (BLOCK_SIZE / sizeof(struct EXT2BlockGroupDescriptor)) / 2u // number of groups in the filesystem
 #define BLOCKS_PER_GROUP (DISK_SPACE / BLOCK_SIZE / GROUPS_COUNT) // number of blocks per group
 #define INODES_TABLE_BLOCK_COUNT 16u 
-#define INODES_PER_GROUP (INODES_PER_TABLE * INODES_TABLE_BLOCK_COUNT) // number of inodes per group
+#define INODES_PER_GROUP (INODES_PER_TABLE * INODES_TABLE_BLOCK_COUNT)
+
+// First data block after all metadata (boot + superblock + BGD + all inode tables)
+// Layout: Block 0=boot, 1=superblock, 2=BGD, 3 to 3+(GROUPS_COUNT*INODES_TABLE_BLOCK_COUNT)-1 = inode tables
+#define FIRST_DATA_BLOCK (3 + (GROUPS_COUNT * INODES_TABLE_BLOCK_COUNT))
 
 
 

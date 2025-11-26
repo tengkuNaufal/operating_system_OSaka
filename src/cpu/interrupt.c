@@ -9,12 +9,190 @@
 #include "header/cpu/gdt.h"
 #include "header/kernel-entrypoint.h"
 #include "header/driver/keyboard.h"
+#include "header/driver/disk.h"
+#include "header/filesystem/ext2.h"
+
+// Syscall numbers
+#define SYSCALL_READ        0
+#define SYSCALL_WRITE       1
+#define SYSCALL_READ_DIR    2
+#define SYSCALL_DELETE      3
+#define SYSCALL_GETCHAR     4
+#define SYSCALL_PUTCHAR     5
+#define SYSCALL_PUTS        6
+#define SYSCALL_PUTS_AT     7
+#define SYSCALL_ACTIVATE_KB 8
+#define SYSCALL_CLEAR       9
+#define SYSCALL_SET_CURSOR  10
+#define SYSCALL_GET_CURSOR  11
+#define SYSCALL_TERMINATE   12
 
 // Define _interrupt_tss_entry in interrupt.c. Hanya satu definisi entry TSS yang diperlukan untuk seluruh sistem.
 // Definisi TSS ini diperlukan untuk System Calls.
 struct TSSEntry _interrupt_tss_entry = {
     .ss0 = GDT_KERNEL_DATA_SEGMENT_SELECTOR,
 };
+
+// Cursor position tracking for syscalls
+static uint8_t cursor_row = 0;
+static uint8_t cursor_col = 0;
+
+// Helper: put a single character and advance cursor
+static void syscall_putchar(char c, uint8_t fg, uint8_t bg) {
+    if (c == '\n') {
+        cursor_row++;
+        cursor_col = 0;
+        if (cursor_row >= 25) {
+            framebuffer_scroll();
+            cursor_row = 24;
+        }
+    } else if (c == '\b') {
+        if (cursor_col > 0) {
+            cursor_col--;
+        } else if (cursor_row > 0) {
+            cursor_row--;
+            cursor_col = 79;
+        }
+        framebuffer_write(cursor_row, cursor_col, ' ', fg, bg);
+    } else if (c == '\t') {
+        // Tab = 4 spaces
+        for (int i = 0; i < 4 && cursor_col < 80; i++) {
+            framebuffer_write(cursor_row, cursor_col, ' ', fg, bg);
+            cursor_col++;
+        }
+        if (cursor_col >= 80) {
+            cursor_col = 0;
+            cursor_row++;
+            if (cursor_row >= 25) {
+                framebuffer_scroll();
+                cursor_row = 24;
+            }
+        }
+    } else {
+        framebuffer_write(cursor_row, cursor_col, c, fg, bg);
+        cursor_col++;
+        if (cursor_col >= 80) {
+            cursor_col = 0;
+            cursor_row++;
+            if (cursor_row >= 25) {
+                framebuffer_scroll();
+                cursor_row = 24;
+            }
+        }
+    }
+    framebuffer_set_cursor(cursor_row, cursor_col);
+}
+
+// Helper: put a string
+static void syscall_puts(const char *str, uint8_t fg, uint8_t bg) {
+    if (!str) return;
+    while (*str) {
+        syscall_putchar(*str++, fg, bg);
+    }
+}
+
+// Syscall handler - called from main_interrupt_handler for INT 0x30
+static void syscall_handler(struct InterruptFrame *frame) {
+    // Syscall number in EAX, arguments in EBX, ECX, EDX, ESI, EDI
+    uint32_t syscall_num = frame->cpu.general.eax;
+    uint32_t arg1 = frame->cpu.general.ebx;
+    uint32_t arg2 = frame->cpu.general.ecx;
+    uint32_t arg3 = frame->cpu.general.edx;
+    // uint32_t arg4 = frame->cpu.index.esi;
+    // uint32_t arg5 = frame->cpu.index.edi;
+
+    int32_t retval = 0;
+
+    switch (syscall_num) {
+        case SYSCALL_READ: {
+            // Read file: arg1 = pointer to EXT2DriverRequest
+            struct EXT2DriverRequest *req = (struct EXT2DriverRequest *)arg1;
+            retval = read(*req);
+            break;
+        }
+        case SYSCALL_WRITE: {
+            // Write file: arg1 = pointer to EXT2DriverRequest
+            struct EXT2DriverRequest *req = (struct EXT2DriverRequest *)arg1;
+            retval = write(req);
+            break;
+        }
+        case SYSCALL_READ_DIR: {
+            // Read directory: arg1 = pointer to EXT2DriverRequest
+            struct EXT2DriverRequest *req = (struct EXT2DriverRequest *)arg1;
+            retval = read_directory(req);
+            break;
+        }
+        case SYSCALL_DELETE: {
+            // Delete: arg1 = pointer to EXT2DriverRequest
+            struct EXT2DriverRequest *req = (struct EXT2DriverRequest *)arg1;
+            retval = delete(*req);
+            break;
+        }
+        case SYSCALL_GETCHAR: {
+            // Get character from keyboard buffer
+            char c = 0;
+            get_keyboard_buffer(&c);
+            retval = (int32_t)c;
+            break;
+        }
+        case SYSCALL_PUTCHAR: {
+            // Put character: arg1 = char, arg2 = fg color, arg3 = bg color
+            syscall_putchar((char)arg1, (uint8_t)arg2, (uint8_t)arg3);
+            break;
+        }
+        case SYSCALL_PUTS: {
+            // Put string: arg1 = string pointer, arg2 = fg, arg3 = bg
+            syscall_puts((const char *)arg1, (uint8_t)arg2, (uint8_t)arg3);
+            break;
+        }
+        case SYSCALL_PUTS_AT: {
+            // Put string at position: arg1 = string, arg2 = row, arg3 = col
+            // Uses default colors (white on black)
+            cursor_row = (uint8_t)arg2;
+            cursor_col = (uint8_t)arg3;
+            syscall_puts((const char *)arg1, 0xF, 0x0);
+            break;
+        }
+        case SYSCALL_ACTIVATE_KB: {
+            // Activate keyboard
+            keyboard_state_activate();
+            break;
+        }
+        case SYSCALL_CLEAR: {
+            // Clear screen
+            framebuffer_clear();
+            cursor_row = 0;
+            cursor_col = 0;
+            break;
+        }
+        case SYSCALL_SET_CURSOR: {
+            // Set cursor: arg1 = row, arg2 = col
+            cursor_row = (uint8_t)arg1;
+            cursor_col = (uint8_t)arg2;
+            framebuffer_set_cursor(cursor_row, cursor_col);
+            break;
+        }
+        case SYSCALL_GET_CURSOR: {
+            // Get cursor: returns (row << 8) | col
+            retval = ((uint32_t)cursor_row << 8) | cursor_col;
+            break;
+        }
+        case SYSCALL_TERMINATE: {
+            // Terminate user program - for now just halt
+            // In a real OS, this would switch to another process
+            syscall_puts("\n[KERNEL] Program terminated.\n", 0xE, 0x0);
+            while (1) { __asm__("hlt"); }
+            break;
+        }
+        default:
+            // Unknown syscall
+            retval = -1;
+            break;
+    }
+
+    // Return value goes in EAX
+    frame->cpu.general.eax = (uint32_t)retval;
+}
 
 void io_wait(void) {
     out(0x80, 0);
@@ -54,93 +232,169 @@ void activate_keyboard_interrupt(void) {
         out(PIC1_DATA, in(PIC1_DATA) & ~(1 << IRQ_KEYBOARD));
 }
 
+// Exception names for better error messages
+static const char *exception_names[] = {
+    "DIVIDE BY ZERO",           // 0
+    "DEBUG",                    // 1
+    "NMI INTERRUPT",            // 2
+    "BREAKPOINT",               // 3
+    "OVERFLOW",                 // 4
+    "BOUND RANGE EXCEEDED",     // 5
+    "INVALID OPCODE",           // 6
+    "DEVICE NOT AVAILABLE",     // 7
+    "DOUBLE FAULT",             // 8
+    "COPROCESSOR OVERRUN",      // 9
+    "INVALID TSS",              // 10
+    "SEGMENT NOT PRESENT",      // 11
+    "STACK-SEGMENT FAULT",      // 12
+    "GENERAL PROTECTION FAULT", // 13
+    "PAGE FAULT",               // 14
+    "RESERVED",                 // 15
+    "x87 FPU EXCEPTION",        // 16
+    "ALIGNMENT CHECK",          // 17
+    "MACHINE CHECK",            // 18
+    "SIMD FPU EXCEPTION",       // 19
+};
+
+// Helper to display exception screen
+static void display_exception(struct InterruptFrame *frame, const char *extra_info, uint32_t extra_val) {
+    framebuffer_clear();
+    
+    // Get exception name
+    const char *name = (frame->int_number < 20) ? exception_names[frame->int_number] : "EXCEPTION";
+    
+    // Title bar with exception name (red background)
+    for (int i = 0; i < 80; i++) {
+        framebuffer_write(0, i, ' ', 0xF, 0x4);
+    }
+    int col = 2;
+    for (int i = 0; name[i] && col < 78; i++) {
+        framebuffer_write(0, col++, name[i], 0xF, 0x4);
+    }
+    
+    // Exception number
+    framebuffer_write(2, 0, 'E', 0xF, 0x0);
+    framebuffer_write(2, 1, 'x', 0xF, 0x0);
+    framebuffer_write(2, 2, 'c', 0xF, 0x0);
+    framebuffer_write(2, 3, 'e', 0xF, 0x0);
+    framebuffer_write(2, 4, 'p', 0xF, 0x0);
+    framebuffer_write(2, 5, 't', 0xF, 0x0);
+    framebuffer_write(2, 6, 'i', 0xF, 0x0);
+    framebuffer_write(2, 7, 'o', 0xF, 0x0);
+    framebuffer_write(2, 8, 'n', 0xF, 0x0);
+    framebuffer_write(2, 9, ':', 0xF, 0x0);
+    framebuffer_write(2, 11, '0', 0xE, 0x0);
+    framebuffer_write(2, 12, 'x', 0xE, 0x0);
+    {
+        uint8_t hi = (frame->int_number >> 4) & 0xF;
+        uint8_t lo = frame->int_number & 0xF;
+        framebuffer_write(2, 13, (hi < 10) ? ('0' + hi) : ('A' + hi - 10), 0xE, 0x0);
+        framebuffer_write(2, 14, (lo < 10) ? ('0' + lo) : ('A' + lo - 10), 0xE, 0x0);
+    }
+    
+    // EIP
+    {
+        const char *label = "EIP:";
+        for (int i = 0; label[i]; i++) framebuffer_write(4, i, label[i], 0xF, 0x0);
+        framebuffer_write(4, 5, '0', 0xB, 0x0);
+        framebuffer_write(4, 6, 'x', 0xB, 0x0);
+        for (int i = 0; i < 8; i++) {
+            uint8_t nibble = (frame->int_stack.eip >> ((7 - i) * 4)) & 0xF;
+            framebuffer_write(4, 7 + i, (nibble < 10) ? ('0' + nibble) : ('A' + nibble - 10), 0xB, 0x0);
+        }
+    }
+    
+    // CS
+    {
+        const char *label = "CS:";
+        for (int i = 0; label[i]; i++) framebuffer_write(5, i, label[i], 0xF, 0x0);
+        framebuffer_write(5, 4, '0', 0xB, 0x0);
+        framebuffer_write(5, 5, 'x', 0xB, 0x0);
+        for (int i = 0; i < 4; i++) {
+            uint8_t nibble = (frame->int_stack.cs >> ((3 - i) * 4)) & 0xF;
+            framebuffer_write(5, 6 + i, (nibble < 10) ? ('0' + nibble) : ('A' + nibble - 10), 0xB, 0x0);
+        }
+    }
+    
+    // Mode indicator
+    if ((frame->int_stack.cs & 0x3) == 3) {
+        const char *mode = "Mode: USER (Ring 3)";
+        for (int i = 0; mode[i]; i++) framebuffer_write(6, i, mode[i], 0xA, 0x0);
+    } else {
+        const char *mode = "Mode: KERNEL (Ring 0)";
+        for (int i = 0; mode[i]; i++) framebuffer_write(6, i, mode[i], 0xC, 0x0);
+    }
+    
+    // Extra info if provided
+    if (extra_info) {
+        col = 0;
+        for (int i = 0; extra_info[i] && col < 70; i++) {
+            framebuffer_write(8, col++, extra_info[i], 0xF, 0x0);
+        }
+        framebuffer_write(8, col++, '0', 0xE, 0x0);
+        framebuffer_write(8, col++, 'x', 0xE, 0x0);
+        for (int i = 0; i < 8; i++) {
+            uint8_t nibble = (extra_val >> ((7 - i) * 4)) & 0xF;
+            framebuffer_write(8, col++, (nibble < 10) ? ('0' + nibble) : ('A' + nibble - 10), 0xE, 0x0);
+        }
+    }
+    
+    // Error code
+    {
+        const char *label = "Error Code: ";
+        col = 0;
+        for (int i = 0; label[i]; i++) framebuffer_write(10, col++, label[i], 0x7, 0x0);
+        framebuffer_write(10, col++, '0', 0x7, 0x0);
+        framebuffer_write(10, col++, 'x', 0x7, 0x0);
+        for (int i = 0; i < 8; i++) {
+            uint8_t nibble = (frame->int_stack.error_code >> ((7 - i) * 4)) & 0xF;
+            framebuffer_write(10, col++, (nibble < 10) ? ('0' + nibble) : ('A' + nibble - 10), 0x7, 0x0);
+        }
+    }
+    
+    // Footer
+    {
+        const char *footer = "System halted. Please restart.";
+        for (int i = 0; footer[i]; i++) framebuffer_write(24, i, footer[i], 0x8, 0x0);
+    }
+}
+
 void main_interrupt_handler(struct InterruptFrame frame) {
     switch (frame.int_number) {
         /* === CPU EXCEPTIONS (0–31) === */
-        case 0: // Divide by Zero
-        case 1: // Debug
-        case 2: // Non-maskable interrupt
-        case 3: // Breakpoint
-        case 4: // Overflow
-        case 5: // Bound Range Exceeded
-        case 6: // Invalid Opcode
-        case 7: // Device Not Available
-        case 8: // Double Fault
-        case 9: // Coprocessor Segment Overrun
+        case 0:  // Divide by Zero
+        case 1:  // Debug
+        case 2:  // Non-maskable interrupt
+        case 3:  // Breakpoint
+        case 4:  // Overflow
+        case 5:  // Bound Range Exceeded
+        case 6:  // Invalid Opcode
+        case 7:  // Device Not Available
+        case 8:  // Double Fault
+        case 9:  // Coprocessor Segment Overrun
         case 10: // Invalid TSS
         case 11: // Segment Not Present
         case 12: // Stack-Segment Fault
         case 13: // General Protection Fault
+            display_exception(&frame, NULL, 0);
+            while (1) { __asm__("hlt"); }
+            break;
+            
         case 14: { // Page Fault
             uint32_t faulting_address;
             __asm__ volatile("mov %%cr2, %0" : "=r"(faulting_address));
-            framebuffer_clear();
-            framebuffer_write(0, 1, 'E', 0, 0x4);
-            framebuffer_write(0, 2, 'x', 0, 0x4);
-            framebuffer_write(0, 3, 'c', 0, 0x4);
-            framebuffer_write(0, 4, 'p', 0, 0x4);
-            framebuffer_write(0, 5, ':', 0, 0x4);
-            framebuffer_write(0, 7, (frame.int_number / 10) + '0', 0, 0x4);
-            framebuffer_write(0, 8, (frame.int_number % 10) + '0', 0, 0x4);
-            framebuffer_write(0, 10, ' ', 0, 0x4);
-            framebuffer_write(0, 11, 'P', 0, 0x4);
-            framebuffer_write(0, 12, ' ', 0, 0x4);
-            // Display faulting address in hex
-            for (int i = 0; i < 8; i++) {
-                uint8_t nibble = (faulting_address >> ((7 - i) * 4)) & 0xF;
-                char hex_char = (nibble < 10) ? ('0' + nibble) : ('A' + nibble - 10);
-                framebuffer_write(0, 13 + i, hex_char, 0, 0x4);
-            }
-            // Show EIP (where fault occurred)
-            framebuffer_write(1, 0, 'E', 0, 0xE);
-            framebuffer_write(1, 1, 'I', 0, 0xE);
-            framebuffer_write(1, 2, 'P', 0, 0xE);
-            framebuffer_write(1, 3, ':', 0, 0xE);
-            framebuffer_write(1, 4, ' ', 0, 0xE);
-            for (int i = 0; i < 8; i++) {
-                uint8_t nibble = (frame.int_stack.eip >> ((7 - i) * 4)) & 0xF;
-                char hex_char = (nibble < 10) ? ('0' + nibble) : ('A' + nibble - 10);
-                framebuffer_write(1, 5 + i, hex_char, 0, 0xE);
-            }
-            // Show ESP (stack pointer)
-            framebuffer_write(2, 0, 'E', 0, 0xE);
-            framebuffer_write(2, 1, 'S', 0, 0xE);
-            framebuffer_write(2, 2, 'P', 0, 0xE);
-            framebuffer_write(2, 3, ':', 0, 0xE);
-            framebuffer_write(2, 4, ' ', 0, 0xE);
-            for (int i = 0; i < 8; i++) {
-                uint8_t nibble = (frame.cpu.stack.esp >> ((7 - i) * 4)) & 0xF;
-                char hex_char = (nibble < 10) ? ('0' + nibble) : ('A' + nibble - 10);
-                framebuffer_write(2, 5 + i, hex_char, 0, 0xE);
-            }
-            // Show CS (code segment - tells us user/kernel mode)
-            framebuffer_write(3, 0, 'C', 0, 0xE);
-            framebuffer_write(3, 1, 'S', 0, 0xE);
-            framebuffer_write(3, 2, ':', 0, 0xE);
-            framebuffer_write(3, 3, ' ', 0, 0xE);
-            for (int i = 0; i < 4; i++) {
-                uint8_t nibble = (frame.int_stack.cs >> ((3 - i) * 4)) & 0xF;
-                char hex_char = (nibble < 10) ? ('0' + nibble) : ('A' + nibble - 10);
-                framebuffer_write(3, 4 + i, hex_char, 0, 0xE);
-            }
+            display_exception(&frame, "Faulting Address: ", faulting_address);
             while (1) { __asm__("hlt"); }
             break;
         }
+        
         case 16: // x87 Floating-Point Exception
         case 17: // Alignment Check
         case 18: // Machine Check
         case 19: // SIMD Floating-Point Exception
         case 20: // Virtualization Exception
         case 30: // Security Exception
-            framebuffer_clear();
-            framebuffer_write(0, 1, 'E', 0, 0x4);
-            framebuffer_write(0, 2, 'x', 0, 0x4);
-            framebuffer_write(0, 3, 'c', 0, 0x4);
-            framebuffer_write(0, 4, 'p', 0, 0x4);
-            framebuffer_write(0, 5, ':', 0, 0x4);
-            framebuffer_write(0, 7, (frame.int_number / 10) + '0', 0, 0x4);
-            framebuffer_write(0, 8, (frame.int_number % 10) + '0', 0, 0x4);
-
+            display_exception(&frame, NULL, 0);
             while (1) { __asm__("hlt"); }
             break;
 
@@ -177,44 +431,73 @@ void main_interrupt_handler(struct InterruptFrame frame) {
             pic_ack(frame.int_number - PIC1_OFFSET);
             break;
 
+        /* === System Call (INT 0x3F) === */
+        case 0x3F:
+            syscall_handler(&frame);
+            break;
+
         /* === Default === */
         default:
             // Interrupt tidak dikenal - show exception number and EIP
             framebuffer_clear();
-            framebuffer_write(0, 0, 'E', 0, 0x4);
-            framebuffer_write(0, 1, 'x', 0, 0x4);
-            framebuffer_write(0, 2, 'c', 0, 0x4);
-            framebuffer_write(0, 3, 'p', 0, 0x4);
-            framebuffer_write(0, 4, ':', 0, 0x4);
-            framebuffer_write(0, 6, (frame.int_number / 10) + '0', 0, 0x4);
-            framebuffer_write(0, 7, (frame.int_number % 10) + '0', 0, 0x4);
+            // Title: "UNKNOWN INTERRUPT"
+            {
+                const char *title = "UNKNOWN INTERRUPT";
+                for (int i = 0; title[i]; i++) {
+                    framebuffer_write(0, i, title[i], 0xF, 0x4);
+                }
+            }
+            // Show interrupt number
+            framebuffer_write(2, 0, 'I', 0xF, 0x0);
+            framebuffer_write(2, 1, 'N', 0xF, 0x0);
+            framebuffer_write(2, 2, 'T', 0xF, 0x0);
+            framebuffer_write(2, 3, ':', 0xF, 0x0);
+            framebuffer_write(2, 5, '0', 0xE, 0x0);
+            framebuffer_write(2, 6, 'x', 0xE, 0x0);
+            {
+                uint8_t hi = (frame.int_number >> 4) & 0xF;
+                uint8_t lo = frame.int_number & 0xF;
+                framebuffer_write(2, 7, (hi < 10) ? ('0' + hi) : ('A' + hi - 10), 0xE, 0x0);
+                framebuffer_write(2, 8, (lo < 10) ? ('0' + lo) : ('A' + lo - 10), 0xE, 0x0);
+            }
             // Show EIP (where exception occurred)
-            framebuffer_write(1, 0, 'E', 0, 0xE);
-            framebuffer_write(1, 1, 'I', 0, 0xE);
-            framebuffer_write(1, 2, 'P', 0, 0xE);
-            framebuffer_write(1, 3, ':', 0, 0xE);
-            framebuffer_write(1, 4, ' ', 0, 0xE);
+            framebuffer_write(3, 0, 'E', 0xF, 0x0);
+            framebuffer_write(3, 1, 'I', 0xF, 0x0);
+            framebuffer_write(3, 2, 'P', 0xF, 0x0);
+            framebuffer_write(3, 3, ':', 0xF, 0x0);
+            framebuffer_write(3, 5, '0', 0xE, 0x0);
+            framebuffer_write(3, 6, 'x', 0xE, 0x0);
             for (int i = 0; i < 8; i++) {
                 uint8_t nibble = (frame.int_stack.eip >> ((7 - i) * 4)) & 0xF;
                 char hex_char = (nibble < 10) ? ('0' + nibble) : ('A' + nibble - 10);
-                framebuffer_write(1, 5 + i, hex_char, 0, 0xE);
+                framebuffer_write(3, 7 + i, hex_char, 0xE, 0x0);
             }
             // Show CS to check if we're in user mode (0x1B = user code segment)
-            framebuffer_write(2, 0, 'C', 0, 0xE);
-            framebuffer_write(2, 1, 'S', 0, 0xE);
-            framebuffer_write(2, 2, ':', 0, 0xE);
-            framebuffer_write(2, 3, ' ', 0, 0xE);
+            framebuffer_write(4, 0, 'C', 0xF, 0x0);
+            framebuffer_write(4, 1, 'S', 0xF, 0x0);
+            framebuffer_write(4, 2, ':', 0xF, 0x0);
+            framebuffer_write(4, 4, '0', 0xE, 0x0);
+            framebuffer_write(4, 5, 'x', 0xE, 0x0);
             for (int i = 0; i < 4; i++) {
                 uint8_t nibble = (frame.int_stack.cs >> ((3 - i) * 4)) & 0xF;
                 char hex_char = (nibble < 10) ? ('0' + nibble) : ('A' + nibble - 10);
-                framebuffer_write(2, 4 + i, hex_char, 0, 0xE);
+                framebuffer_write(4, 6 + i, hex_char, 0xE, 0x0);
+            }
+            // Mode indicator
+            if ((frame.int_stack.cs & 0x3) == 3) {
+                const char *mode = "Mode: USER";
+                for (int i = 0; mode[i]; i++) {
+                    framebuffer_write(5, i, mode[i], 0xA, 0x0);
+                }
+            } else {
+                const char *mode = "Mode: KERNEL";
+                for (int i = 0; mode[i]; i++) {
+                    framebuffer_write(5, i, mode[i], 0xC, 0x0);
+                }
             }
             while (1) { __asm__("hlt"); }
             break;
     }
-
-    
-
 }
 
 // Set kernel stack in TSS
