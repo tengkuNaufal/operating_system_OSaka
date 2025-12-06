@@ -6,11 +6,34 @@
 #include <stddef.h>
 
 // Syscall numbers - must match kernel definitions in interrupt.c
+#define SYSCALL_READ        0
+#define SYSCALL_WRITE       1
+#define SYSCALL_READ_DIR    2
+#define SYSCALL_DELETE      3
 #define SYSCALL_GETCHAR     4
 #define SYSCALL_PUTCHAR     5
 #define SYSCALL_PUTS        6
+#define SYSCALL_PUTS_AT     7
 #define SYSCALL_ACTIVATE_KB 8
 #define SYSCALL_CLEAR       9
+#define SYSCALL_SET_CURSOR  10
+#define SYSCALL_GET_CURSOR  11
+#define SYSCALL_TERMINATE   12
+#define SYSCALL_EXEC        13
+#define SYSCALL_GETPID      14
+#define SYSCALL_GET_TICK    15
+#define SYSCALL_PS          16
+#define SYSCALL_KILL        17
+
+// EXT2 driver request structure (matches kernel definition)
+struct EXT2DriverRequest {
+    void *buf;
+    char *name;
+    uint8_t name_len;
+    uint32_t parent_inode;
+    uint32_t buffer_size;
+    bool is_directory;
+} __attribute__((packed));
 
 // Generic syscall with up to 3 arguments
 // Uses INT 0x3F to call kernel
@@ -50,6 +73,70 @@ static inline void sys_activate_keyboard(void) {
 // Clear screen
 static inline void sys_clear(void) {
     syscall(SYSCALL_CLEAR, 0, 0, 0);
+}
+
+// Set cursor position
+static inline void sys_set_cursor(uint8_t row, uint8_t col) {
+    syscall(SYSCALL_SET_CURSOR, row, col, 0);
+}
+
+// Get cursor position (returns (row << 8) | col)
+static inline uint16_t sys_get_cursor(void) {
+    return (uint16_t)syscall(SYSCALL_GET_CURSOR, 0, 0, 0);
+}
+
+// === Filesystem Operations ===
+
+// Read a file into buffer
+static inline int8_t sys_read(struct EXT2DriverRequest *request) {
+    return (int8_t)syscall(SYSCALL_READ, (uint32_t)request, 0, 0);
+}
+
+// Write a file or create directory
+static inline int8_t sys_write(struct EXT2DriverRequest *request) {
+    return (int8_t)syscall(SYSCALL_WRITE, (uint32_t)request, 0, 0);
+}
+
+// Read directory contents
+static inline int8_t sys_read_dir(struct EXT2DriverRequest *request) {
+    return (int8_t)syscall(SYSCALL_READ_DIR, (uint32_t)request, 0, 0);
+}
+
+// Delete a file or directory
+static inline int8_t sys_delete(struct EXT2DriverRequest *request) {
+    return (int8_t)syscall(SYSCALL_DELETE, (uint32_t)request, 0, 0);
+}
+
+// === Process Management ===
+
+// Terminate current process
+static inline void sys_exit(void) {
+    syscall(SYSCALL_TERMINATE, 0, 0, 0);
+}
+
+// Execute a new program (returns PID or 0 on failure)
+static inline uint32_t sys_exec(struct EXT2DriverRequest *request) {
+    return (uint32_t)syscall(SYSCALL_EXEC, (uint32_t)request, 0, 0);
+}
+
+// Get current process ID
+static inline uint32_t sys_getpid(void) {
+    return (uint32_t)syscall(SYSCALL_GETPID, 0, 0, 0);
+}
+
+// Get system tick count
+static inline uint32_t sys_get_tick(void) {
+    return (uint32_t)syscall(SYSCALL_GET_TICK, 0, 0, 0);
+}
+
+// List processes (writes process info to buffer, returns bytes written)
+static inline int32_t sys_ps(char *buffer, uint32_t buffer_size) {
+    return syscall(SYSCALL_PS, (uint32_t)buffer, buffer_size, 0);
+}
+
+// Kill a process by PID (returns 0 on success, -1 on failure)
+static inline int32_t sys_kill(uint32_t pid) {
+    return syscall(SYSCALL_KILL, pid, 0, 0);
 }
 
 #endif

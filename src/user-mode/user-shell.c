@@ -1,19 +1,1854 @@
 #include "header/user/syscall.h"
 
+// === String utility functions ===
+
+static int str_len(const char *s) {
+    int len = 0;
+    while (s[len]) len++;
+    return len;
+}
+
+static void str_cpy(char *dest, const char *src) {
+    while (*src) *dest++ = *src++;
+    *dest = '\0';
+}
+
+static int str_cmp(const char *a, const char *b) {
+    while (*a && *b && *a == *b) { a++; b++; }
+    return (unsigned char)*a - (unsigned char)*b;
+}
+
+static int str_ncmp(const char *a, const char *b, int n) {
+    for (int i = 0; i < n && *a && *b; i++) {
+        if (*a != *b) return (unsigned char)*a - (unsigned char)*b;
+        a++; b++;
+    }
+    return 0;
+}
+
+static void mem_set(void *ptr, int value, int size) {
+    char *p = (char *)ptr;
+    for (int i = 0; i < size; i++) p[i] = (char)value;
+}
+
+static void mem_cpy(void *dest, const void *src, int size) __attribute__((unused));
+static void mem_cpy(void *dest, const void *src, int size) {
+    char *d = (char *)dest;
+    const char *s = (const char *)src;
+    for (int i = 0; i < size; i++) d[i] = s[i];
+}
+
+// === Global state ===
+
+static uint32_t current_dir_inode = 1;  // Root directory
+static char current_path[256] = "/";
+
+// Directory entry structure (matches kernel)
+struct DirEntry {
+    uint32_t inode;
+    uint16_t rec_len;
+    uint16_t name_len;
+    uint8_t file_type;
+} __attribute__((packed));
+
+#define EXT2_FT_REG_FILE 1
+#define EXT2_FT_DIR      2
+
+// === Helper functions ===
+
+static char *get_entry_name(struct DirEntry *e) {
+    return (char *)((uint8_t *)e + sizeof(struct DirEntry));
+}
+
+static struct DirEntry *get_next_entry(struct DirEntry *e) __attribute__((unused));
+static struct DirEntry *get_next_entry(struct DirEntry *e) {
+    if (e->rec_len == 0) return (struct DirEntry *)0;
+    return (struct DirEntry *)((uint8_t *)e + e->rec_len);
+}
+
+// Print a number
+static void print_num(uint32_t n, uint8_t fg, uint8_t bg) {
+    char buf[16];
+    int idx = 0;
+    if (n == 0) buf[idx++] = '0';
+    else {
+        char tmp[16];
+        int t = 0;
+        while (n > 0) {
+            tmp[t++] = '0' + (n % 10);
+            n /= 10;
+        }
+        while (t > 0) buf[idx++] = tmp[--t];
+    }
+    buf[idx] = '\0';
+    sys_puts(buf, fg, bg);
+}
+
+// Find an entry in a directory by name, returns inode or 0
+static uint32_t find_in_dir(uint32_t dir_inode, const char *name, int name_len, uint8_t *out_type) {
+    static char dir_buf[4096];
+    
+    struct EXT2DriverRequest req = {
+        .buf = dir_buf,
+        .name = (char *)"",
+        .name_len = 0,
+        .parent_inode = dir_inode,
+        .buffer_size = sizeof(dir_buf),
+        .is_directory = true
+    };
+    
+    if (sys_read_dir(&req) != 0) return 0;
+    
+    uint32_t offset = 0;
+    while (offset < sizeof(dir_buf)) {
+        struct DirEntry *e = (struct DirEntry *)(dir_buf + offset);
+        if (e->inode == 0 || e->rec_len == 0) break;
+        
+        char *ename = get_entry_name(e);
+        if ((int)e->name_len == name_len) {
+            int match = 1;
+            for (int i = 0; i < name_len; i++) {
+                if (ename[i] != name[i]) { match = 0; break; }
+            }
+            if (match) {
+                if (out_type) *out_type = e->file_type;
+                return e->inode;
+            }
+        }
+        offset += e->rec_len;
+    }
+    return 0;
+}
+
+// Resolve a path to an inode
+static uint32_t resolve_path(const char *path, uint8_t *out_type) {
+    uint32_t inode = (path[0] == '/') ? 1 : current_dir_inode;
+    int i = (path[0] == '/') ? 1 : 0;
+    
+    while (path[i]) {
+        // Skip slashes
+        while (path[i] == '/') i++;
+        if (!path[i]) break;
+        
+        // Get component name
+        int start = i;
+        while (path[i] && path[i] != '/') i++;
+        int len = i - start;
+        
+        char component[64];
+        if (len >= 64) len = 63;
+        for (int j = 0; j < len; j++) component[j] = path[start + j];
+        component[len] = '\0';
+        
+        uint8_t type;
+        inode = find_in_dir(inode, component, len, &type);
+        if (inode == 0) return 0;
+        if (out_type) *out_type = type;
+    }
+    
+    return inode;
+}
+
+// === Path normalization helper ===
+
+// Normalize a path by resolving . and .. components
+// Takes input path and base path, outputs normalized absolute path
+static void normalize_path(const char *input, char *output) {
+    static char temp[256];
+    static char components[16][64];  // Max 16 path components
+    int comp_count = 0;
+    
+    // Start with current path if input is relative
+    if (input[0] != '/') {
+        str_cpy(temp, current_path);
+        int len = str_len(temp);
+        if (len > 1 || temp[0] != '/') {
+            if (temp[len-1] != '/') temp[len++] = '/';
+        }
+        str_cpy(temp + len, input);
+    } else {
+        str_cpy(temp, input);
+    }
+    
+    // Parse path into components
+    int i = 0;
+    while (temp[i]) {
+        // Skip slashes
+        while (temp[i] == '/') i++;
+        if (!temp[i]) break;
+        
+        // Get component
+        int start = i;
+        while (temp[i] && temp[i] != '/') i++;
+        int len = i - start;
+        
+        if (len == 1 && temp[start] == '.') {
+            // Current dir - skip
+            continue;
+        } else if (len == 2 && temp[start] == '.' && temp[start+1] == '.') {
+            // Parent dir - pop one component
+            if (comp_count > 0) comp_count--;
+        } else {
+            // Regular component - push
+            if (comp_count < 16 && len < 64) {
+                for (int j = 0; j < len; j++) {
+                    components[comp_count][j] = temp[start + j];
+                }
+                components[comp_count][len] = '\0';
+                comp_count++;
+            }
+        }
+    }
+    
+    // Build output path
+    if (comp_count == 0) {
+        output[0] = '/';
+        output[1] = '\0';
+    } else {
+        int pos = 0;
+        for (int c = 0; c < comp_count; c++) {
+            output[pos++] = '/';
+            for (int j = 0; components[c][j]; j++) {
+                output[pos++] = components[c][j];
+            }
+        }
+        output[pos] = '\0';
+    }
+}
+
+// === Shell commands ===
+
+// cd - change directory
+static void cmd_cd(char *args) {
+    if (!args || !args[0]) {
+        // cd with no args -> go to root
+        current_dir_inode = 1;
+        str_cpy(current_path, "/");
+        return;
+    }
+    
+    // Normalize the path first
+    static char normalized[256];
+    normalize_path(args, normalized);
+    
+    // Resolve the normalized path
+    uint8_t type;
+    uint32_t inode = resolve_path(normalized, &type);
+    
+    if (inode == 0) {
+        sys_puts("cd: ", 0xC, 0x0);
+        sys_puts(args, 0xC, 0x0);
+        sys_puts(": No such directory\n", 0xC, 0x0);
+        return;
+    }
+    
+    if (type != EXT2_FT_DIR) {
+        sys_puts("cd: ", 0xC, 0x0);
+        sys_puts(args, 0xC, 0x0);
+        sys_puts(": Not a directory\n", 0xC, 0x0);
+        return;
+    }
+    
+    current_dir_inode = inode;
+    str_cpy(current_path, normalized);
+}
+
+// ls - list directory
+static void cmd_ls(char *args) {
+    uint32_t dir_inode = current_dir_inode;
+    
+    if (args && args[0]) {
+        uint8_t type;
+        dir_inode = resolve_path(args, &type);
+        if (dir_inode == 0 || type != EXT2_FT_DIR) {
+            sys_puts("ls: cannot access '", 0xC, 0x0);
+            sys_puts(args, 0xC, 0x0);
+            sys_puts("'\n", 0xC, 0x0);
+            return;
+        }
+    }
+    
+    static char dir_buf[4096];
+    struct EXT2DriverRequest req = {
+        .buf = dir_buf,
+        .name = (char *)"",
+        .name_len = 0,
+        .parent_inode = dir_inode,
+        .buffer_size = sizeof(dir_buf),
+        .is_directory = true
+    };
+    
+    if (sys_read_dir(&req) != 0) {
+        sys_puts("ls: failed to read directory\n", 0xC, 0x0);
+        return;
+    }
+    
+    uint32_t offset = 0;
+    int count = 0;
+    while (offset < sizeof(dir_buf)) {
+        struct DirEntry *e = (struct DirEntry *)(dir_buf + offset);
+        if (e->inode == 0 || e->rec_len == 0) break;
+        
+        char *name = get_entry_name(e);
+        char name_buf[64];
+        int nlen = (e->name_len < 63) ? e->name_len : 63;
+        for (int i = 0; i < nlen; i++) name_buf[i] = name[i];
+        name_buf[nlen] = '\0';
+        
+        // Color based on type
+        uint8_t color = 0xF;  // White for files
+        if (e->file_type == EXT2_FT_DIR) color = 0xB;  // Cyan for directories
+        
+        sys_puts(name_buf, color, 0x0);
+        
+        // Add / suffix for directories
+        if (e->file_type == EXT2_FT_DIR) {
+            sys_puts("/", color, 0x0);
+        }
+        
+        sys_puts("  ", 0xF, 0x0);
+        count++;
+        
+        // Newline every 4 items
+        if (count % 4 == 0) sys_puts("\n", 0xF, 0x0);
+        
+        offset += e->rec_len;
+    }
+    
+    if (count % 4 != 0) sys_puts("\n", 0xF, 0x0);
+}
+
+// mkdir - make directory
+static void cmd_mkdir(char *args) {
+    if (!args || !args[0]) {
+        sys_puts("mkdir: missing operand\n", 0xC, 0x0);
+        return;
+    }
+    
+    // Check if already exists
+    if (find_in_dir(current_dir_inode, args, str_len(args), (uint8_t *)0) != 0) {
+        sys_puts("mkdir: cannot create directory '", 0xC, 0x0);
+        sys_puts(args, 0xC, 0x0);
+        sys_puts("': File exists\n", 0xC, 0x0);
+        return;
+    }
+    
+    struct EXT2DriverRequest req = {
+        .buf = (void *)0,
+        .name = args,
+        .name_len = (uint8_t)str_len(args),
+        .parent_inode = current_dir_inode,
+        .buffer_size = 0,  // 0 = create directory
+        .is_directory = true
+    };
+    
+    int8_t result = sys_write(&req);
+    if (result != 0) {
+        sys_puts("mkdir: failed to create directory\n", 0xC, 0x0);
+    }
+}
+
+// cat - display file contents
+static void cmd_cat(char *args) {
+    if (!args || !args[0]) {
+        sys_puts("cat: missing file operand\n", 0xC, 0x0);
+        return;
+    }
+    
+    // Parse filename and parent directory
+    uint32_t parent = current_dir_inode;
+    char *filename = args;
+    
+    // Handle paths
+    int last_slash = -1;
+    for (int i = 0; args[i]; i++) {
+        if (args[i] == '/') last_slash = i;
+    }
+    
+    static char path_buf[256];
+    if (last_slash >= 0) {
+        // Has path component
+        for (int i = 0; i < last_slash; i++) path_buf[i] = args[i];
+        path_buf[last_slash] = '\0';
+        uint8_t type;
+        parent = resolve_path(path_buf, &type);
+        if (parent == 0 || type != EXT2_FT_DIR) {
+            sys_puts("cat: ", 0xC, 0x0);
+            sys_puts(args, 0xC, 0x0);
+            sys_puts(": No such file\n", 0xC, 0x0);
+            return;
+        }
+        filename = args + last_slash + 1;
+    }
+    
+    // Check if it's a directory
+    uint8_t type;
+    if (find_in_dir(parent, filename, str_len(filename), &type) != 0) {
+        if (type == EXT2_FT_DIR) {
+            sys_puts("cat: ", 0xC, 0x0);
+            sys_puts(args, 0xC, 0x0);
+            sys_puts(": Is a directory\n", 0xC, 0x0);
+            return;
+        }
+    }
+    
+    static char file_buf[4096];
+    mem_set(file_buf, 0, sizeof(file_buf));
+    
+    struct EXT2DriverRequest req = {
+        .buf = file_buf,
+        .name = filename,
+        .name_len = (uint8_t)str_len(filename),
+        .parent_inode = parent,
+        .buffer_size = sizeof(file_buf) - 1,
+        .is_directory = false
+    };
+    
+    int8_t result = sys_read(&req);
+    if (result != 0) {
+        sys_puts("cat: ", 0xC, 0x0);
+        sys_puts(args, 0xC, 0x0);
+        sys_puts(": No such file\n", 0xC, 0x0);
+        return;
+    }
+    
+    sys_puts(file_buf, 0xF, 0x0);
+    sys_puts("\n", 0xF, 0x0);
+}
+
+// Helper function to copy a single file
+static int copy_single_file(uint32_t src_parent, const char *src_name, 
+                           uint32_t dst_parent, const char *dst_name) {
+    static char file_buf[4096];
+    mem_set(file_buf, 0, sizeof(file_buf));
+    
+    struct EXT2DriverRequest read_req = {
+        .buf = file_buf,
+        .name = (char *)src_name,
+        .name_len = (uint8_t)str_len(src_name),
+        .parent_inode = src_parent,
+        .buffer_size = sizeof(file_buf),
+        .is_directory = false
+    };
+    
+    if (sys_read(&read_req) != 0) return -1;
+    
+    // Find file size
+    uint32_t file_size = 0;
+    for (uint32_t i = 0; i < sizeof(file_buf); i++) {
+        if (file_buf[i] == '\0') break;
+        file_size = i + 1;
+    }
+    
+    struct EXT2DriverRequest write_req = {
+        .buf = file_buf,
+        .name = (char *)dst_name,
+        .name_len = (uint8_t)str_len(dst_name),
+        .parent_inode = dst_parent,
+        .buffer_size = file_size,
+        .is_directory = false
+    };
+    
+    return sys_write(&write_req);
+}
+
+// Recursive directory copy helper
+static void copy_directory_recursive(uint32_t src_inode, uint32_t dst_parent, const char *dst_name) {
+    static char dir_buf[4096];
+    
+    // Create destination directory
+    struct EXT2DriverRequest mkdir_req = {
+        .buf = (void *)0,
+        .name = (char *)dst_name,
+        .name_len = (uint8_t)str_len(dst_name),
+        .parent_inode = dst_parent,
+        .buffer_size = 0,
+        .is_directory = true
+    };
+    
+    if (sys_write(&mkdir_req) != 0) {
+        sys_puts("cp: cannot create directory '", 0xC, 0x0);
+        sys_puts(dst_name, 0xC, 0x0);
+        sys_puts("'\n", 0xC, 0x0);
+        return;
+    }
+    
+    // Get the new directory's inode
+    uint8_t type;
+    uint32_t new_dir_inode = find_in_dir(dst_parent, dst_name, str_len(dst_name), &type);
+    if (new_dir_inode == 0) return;
+    
+    // Read source directory contents
+    struct EXT2DriverRequest read_req = {
+        .buf = dir_buf,
+        .name = (char *)"",
+        .name_len = 0,
+        .parent_inode = src_inode,
+        .buffer_size = sizeof(dir_buf),
+        .is_directory = true
+    };
+    
+    if (sys_read_dir(&read_req) != 0) return;
+    
+    // Iterate through entries
+    uint32_t offset = 0;
+    while (offset < sizeof(dir_buf)) {
+        struct DirEntry *e = (struct DirEntry *)(dir_buf + offset);
+        if (e->inode == 0 || e->rec_len == 0) break;
+        
+        char *name = get_entry_name(e);
+        char name_buf[64];
+        int nlen = (e->name_len < 63) ? e->name_len : 63;
+        for (int i = 0; i < nlen; i++) name_buf[i] = name[i];
+        name_buf[nlen] = '\0';
+        
+        // Skip . and ..
+        if (str_cmp(name_buf, ".") == 0 || str_cmp(name_buf, "..") == 0) {
+            offset += e->rec_len;
+            continue;
+        }
+        
+        if (e->file_type == EXT2_FT_DIR) {
+            // Recursively copy subdirectory
+            copy_directory_recursive(e->inode, new_dir_inode, name_buf);
+        } else {
+            // Copy file
+            copy_single_file(src_inode, name_buf, new_dir_inode, name_buf);
+        }
+        
+        offset += e->rec_len;
+    }
+}
+
+// cp - copy file or directory
+static void cmd_cp(char *args) {
+    if (!args || !args[0]) {
+        sys_puts("cp: missing file operand\n", 0xC, 0x0);
+        return;
+    }
+    
+    // Check for -r flag (recursive)
+    bool recursive = false;
+    if (args[0] == '-' && args[1] == 'r') {
+        recursive = true;
+        args += 2;
+        while (*args == ' ') args++;
+    }
+    
+    // Parse source and destination
+    char *src = args;
+    char *dst = (char *)0;
+    
+    // Find space separator
+    for (int i = 0; args[i]; i++) {
+        if (args[i] == ' ') {
+            args[i] = '\0';
+            dst = args + i + 1;
+            while (*dst == ' ') dst++;
+            break;
+        }
+    }
+    
+    if (!dst || !dst[0]) {
+        sys_puts("cp: missing destination operand\n", 0xC, 0x0);
+        return;
+    }
+    
+    // Resolve source
+    uint32_t src_parent = current_dir_inode;
+    char *src_name = src;
+    
+    int last_slash = -1;
+    for (int i = 0; src[i]; i++) {
+        if (src[i] == '/') last_slash = i;
+    }
+    
+    static char path_buf[256];
+    if (last_slash >= 0) {
+        for (int i = 0; i < last_slash; i++) path_buf[i] = src[i];
+        path_buf[last_slash] = '\0';
+        uint8_t type;
+        src_parent = resolve_path(path_buf, &type);
+        if (src_parent == 0) {
+            sys_puts("cp: cannot stat '", 0xC, 0x0);
+            sys_puts(src, 0xC, 0x0);
+            sys_puts("'\n", 0xC, 0x0);
+            return;
+        }
+        src_name = src + last_slash + 1;
+    }
+    
+    // Check source type
+    uint8_t src_type;
+    uint32_t src_inode = find_in_dir(src_parent, src_name, str_len(src_name), &src_type);
+    if (src_inode == 0) {
+        sys_puts("cp: cannot stat '", 0xC, 0x0);
+        sys_puts(src, 0xC, 0x0);
+        sys_puts("': No such file or directory\n", 0xC, 0x0);
+        return;
+    }
+    
+    // If source is directory, need -r flag
+    if (src_type == EXT2_FT_DIR && !recursive) {
+        sys_puts("cp: -r not specified; omitting directory '", 0xC, 0x0);
+        sys_puts(src, 0xC, 0x0);
+        sys_puts("'\n", 0xC, 0x0);
+        return;
+    }
+    
+    // Resolve destination
+    uint32_t dst_parent = current_dir_inode;
+    char *dst_name = dst;
+    
+    last_slash = -1;
+    for (int i = 0; dst[i]; i++) {
+        if (dst[i] == '/') last_slash = i;
+    }
+    
+    if (last_slash >= 0) {
+        for (int i = 0; i < last_slash; i++) path_buf[i] = dst[i];
+        path_buf[last_slash] = '\0';
+        uint8_t type;
+        dst_parent = resolve_path(path_buf, &type);
+        if (dst_parent == 0) {
+            sys_puts("cp: cannot create '", 0xC, 0x0);
+            sys_puts(dst, 0xC, 0x0);
+            sys_puts("'\n", 0xC, 0x0);
+            return;
+        }
+        dst_name = dst + last_slash + 1;
+    }
+    
+    if (src_type == EXT2_FT_DIR) {
+        // Recursive directory copy
+        copy_directory_recursive(src_inode, dst_parent, dst_name);
+    } else {
+        // Copy single file
+        if (copy_single_file(src_parent, src_name, dst_parent, dst_name) != 0) {
+            sys_puts("cp: cannot create '", 0xC, 0x0);
+            sys_puts(dst, 0xC, 0x0);
+            sys_puts("'\n", 0xC, 0x0);
+        }
+    }
+}
+
+// rm - remove file or directory
+static void cmd_rm(char *args) {
+    if (!args || !args[0]) {
+        sys_puts("rm: missing operand\n", 0xC, 0x0);
+        return;
+    }
+    
+    // Check for -r flag (recursive)
+    bool recursive = false;
+    if (args[0] == '-' && args[1] == 'r') {
+        recursive = true;
+        args += 2;
+        while (*args == ' ') args++;
+    }
+    
+    uint32_t parent = current_dir_inode;
+    char *name = args;
+    
+    int last_slash = -1;
+    for (int i = 0; args[i]; i++) {
+        if (args[i] == '/') last_slash = i;
+    }
+    
+    static char path_buf[256];
+    if (last_slash >= 0) {
+        for (int i = 0; i < last_slash; i++) path_buf[i] = args[i];
+        path_buf[last_slash] = '\0';
+        uint8_t type;
+        parent = resolve_path(path_buf, &type);
+        if (parent == 0) {
+            sys_puts("rm: cannot remove '", 0xC, 0x0);
+            sys_puts(args, 0xC, 0x0);
+            sys_puts("': No such file\n", 0xC, 0x0);
+            return;
+        }
+        name = args + last_slash + 1;
+    }
+    
+    // Check type
+    uint8_t type;
+    if (find_in_dir(parent, name, str_len(name), &type) == 0) {
+        sys_puts("rm: cannot remove '", 0xC, 0x0);
+        sys_puts(args, 0xC, 0x0);
+        sys_puts("': No such file\n", 0xC, 0x0);
+        return;
+    }
+    
+    if (type == EXT2_FT_DIR && !recursive) {
+        sys_puts("rm: cannot remove '", 0xC, 0x0);
+        sys_puts(args, 0xC, 0x0);
+        sys_puts("': Is a directory (use -r)\n", 0xC, 0x0);
+        return;
+    }
+    
+    struct EXT2DriverRequest req = {
+        .buf = (void *)0,
+        .name = name,
+        .name_len = (uint8_t)str_len(name),
+        .parent_inode = parent,
+        .buffer_size = 0,
+        .is_directory = (type == EXT2_FT_DIR)
+    };
+    
+    int8_t result = sys_delete(&req);
+    if (result != 0) {
+        if (result == 2) {
+            sys_puts("rm: cannot remove '", 0xC, 0x0);
+            sys_puts(args, 0xC, 0x0);
+            sys_puts("': Directory not empty\n", 0xC, 0x0);
+        } else {
+            sys_puts("rm: failed to remove\n", 0xC, 0x0);
+        }
+    }
+}
+
+// mv - move/rename file
+static void cmd_mv(char *args) {
+    if (!args || !args[0]) {
+        sys_puts("mv: missing file operand\n", 0xC, 0x0);
+        return;
+    }
+    
+    // Parse source and destination
+    char *src = args;
+    char *dst = (char *)0;
+    
+    for (int i = 0; args[i]; i++) {
+        if (args[i] == ' ') {
+            args[i] = '\0';
+            dst = args + i + 1;
+            while (*dst == ' ') dst++;
+            break;
+        }
+    }
+    
+    if (!dst || !dst[0]) {
+        sys_puts("mv: missing destination operand\n", 0xC, 0x0);
+        return;
+    }
+    
+    // Copy then delete (simple implementation)
+    // Save original args
+    static char src_copy[128], dst_copy[128];
+    str_cpy(src_copy, src);
+    str_cpy(dst_copy, dst);
+    
+    // Reconstruct args for cp
+    static char cp_args[260];
+    str_cpy(cp_args, src_copy);
+    int len = str_len(cp_args);
+    cp_args[len++] = ' ';
+    str_cpy(cp_args + len, dst_copy);
+    
+    cmd_cp(cp_args);
+    
+    // Check if copy succeeded by verifying destination exists
+    uint8_t type;
+    
+    uint32_t dst_parent = current_dir_inode;
+    char *dst_name = dst_copy;
+    int last_slash = -1;
+    for (int i = 0; dst_copy[i]; i++) {
+        if (dst_copy[i] == '/') last_slash = i;
+    }
+    
+    static char path_buf[256];
+    if (last_slash >= 0) {
+        for (int i = 0; i < last_slash; i++) path_buf[i] = dst_copy[i];
+        path_buf[last_slash] = '\0';
+        dst_parent = resolve_path(path_buf, &type);
+        dst_name = dst_copy + last_slash + 1;
+    }
+    
+    if (find_in_dir(dst_parent, dst_name, str_len(dst_name), &type) != 0) {
+        // Delete source
+        cmd_rm(src_copy);
+    }
+}
+
+// find - search for files
+static void cmd_find(char *args) {
+    char *search_dir = (char *)".";
+    char *search_name = (char *)0;
+    
+    if (args && args[0]) {
+        search_dir = args;
+        // Look for -name flag
+        for (int i = 0; args[i]; i++) {
+            if (args[i] == ' ' && args[i+1] == '-' && args[i+2] == 'n') {
+                args[i] = '\0';
+                // Find the actual name after -name
+                int j = i + 1;
+                while (args[j] && args[j] != ' ') j++;
+                while (args[j] == ' ') j++;
+                search_name = args + j;
+                break;
+            }
+        }
+    }
+    
+    // Resolve the search directory
+    uint8_t type;
+    uint32_t dir_inode = resolve_path(search_dir, &type);
+    if (dir_inode == 0 || type != EXT2_FT_DIR) {
+        sys_puts("find: '", 0xC, 0x0);
+        sys_puts(search_dir, 0xC, 0x0);
+        sys_puts("': No such directory\n", 0xC, 0x0);
+        return;
+    }
+    
+    // List all entries in directory
+    static char dir_buf[4096];
+    struct EXT2DriverRequest req = {
+        .buf = dir_buf,
+        .name = (char *)"",
+        .name_len = 0,
+        .parent_inode = dir_inode,
+        .buffer_size = sizeof(dir_buf),
+        .is_directory = true
+    };
+    
+    if (sys_read_dir(&req) != 0) {
+        sys_puts("find: cannot read directory\n", 0xC, 0x0);
+        return;
+    }
+    
+    uint32_t offset = 0;
+    while (offset < sizeof(dir_buf)) {
+        struct DirEntry *e = (struct DirEntry *)(dir_buf + offset);
+        if (e->inode == 0 || e->rec_len == 0) break;
+        
+        char *name = get_entry_name(e);
+        char name_buf[64];
+        int nlen = (e->name_len < 63) ? e->name_len : 63;
+        for (int i = 0; i < nlen; i++) name_buf[i] = name[i];
+        name_buf[nlen] = '\0';
+        
+        // Skip . and ..
+        if (str_cmp(name_buf, ".") == 0 || str_cmp(name_buf, "..") == 0) {
+            offset += e->rec_len;
+            continue;
+        }
+        
+        // Check if matches search pattern
+        bool show = true;
+        if (search_name && search_name[0]) {
+            show = false;
+            // Simple substring match
+            int name_len = str_len(name_buf);
+            int pattern_len = str_len(search_name);
+            for (int i = 0; i <= name_len - pattern_len; i++) {
+                if (str_ncmp(name_buf + i, search_name, pattern_len) == 0) {
+                    show = true;
+                    break;
+                }
+            }
+        }
+        
+        if (show) {
+            sys_puts(search_dir, 0xF, 0x0);
+            sys_puts("/", 0xF, 0x0);
+            sys_puts(name_buf, 0xF, 0x0);
+            sys_puts("\n", 0xF, 0x0);
+        }
+        
+        offset += e->rec_len;
+    }
+}
+
+// grep - search for pattern in file(s)
+static void cmd_grep(char *args) {
+    if (!args || !args[0]) {
+        sys_puts("grep: missing pattern\n", 0xC, 0x0);
+        sys_puts("Usage: grep PATTERN [FILE]\n", 0x7, 0x0);
+        return;
+    }
+    
+    // Check for -i flag (case insensitive)
+    bool case_insensitive = false;
+    bool show_line_numbers = false;
+    
+    while (args[0] == '-') {
+        if (args[1] == 'i') {
+            case_insensitive = true;
+            args += 2;
+            while (*args == ' ') args++;
+        } else if (args[1] == 'n') {
+            show_line_numbers = true;
+            args += 2;
+            while (*args == ' ') args++;
+        } else {
+            break;
+        }
+    }
+    
+    // Parse pattern and filename
+    char *pattern = args;
+    char *filename = (char *)0;
+    
+    // Handle quoted pattern
+    if (pattern[0] == '"') {
+        pattern++;
+        for (int i = 0; args[i]; i++) {
+            if (args[i] == '"' && i > 0) {
+                args[i] = '\0';
+                filename = args + i + 1;
+                while (*filename == ' ') filename++;
+                break;
+            }
+        }
+    } else {
+        // Find space separator
+        for (int i = 0; args[i]; i++) {
+            if (args[i] == ' ') {
+                args[i] = '\0';
+                filename = args + i + 1;
+                while (*filename == ' ') filename++;
+                break;
+            }
+        }
+    }
+    
+    if (!filename || !filename[0]) {
+        sys_puts("grep: missing file operand\n", 0xC, 0x0);
+        return;
+    }
+    
+    // Resolve file path
+    uint32_t parent = current_dir_inode;
+    char *name = filename;
+    
+    int last_slash = -1;
+    for (int i = 0; filename[i]; i++) {
+        if (filename[i] == '/') last_slash = i;
+    }
+    
+    static char path_buf[256];
+    if (last_slash >= 0) {
+        for (int i = 0; i < last_slash; i++) path_buf[i] = filename[i];
+        path_buf[last_slash] = '\0';
+        uint8_t type;
+        parent = resolve_path(path_buf, &type);
+        if (parent == 0) {
+            sys_puts("grep: ", 0xC, 0x0);
+            sys_puts(filename, 0xC, 0x0);
+            sys_puts(": No such file\n", 0xC, 0x0);
+            return;
+        }
+        name = filename + last_slash + 1;
+    }
+    
+    // Check if it's a directory
+    uint8_t type;
+    if (find_in_dir(parent, name, str_len(name), &type) == 0) {
+        sys_puts("grep: ", 0xC, 0x0);
+        sys_puts(filename, 0xC, 0x0);
+        sys_puts(": No such file\n", 0xC, 0x0);
+        return;
+    }
+    
+    if (type == EXT2_FT_DIR) {
+        sys_puts("grep: ", 0xC, 0x0);
+        sys_puts(filename, 0xC, 0x0);
+        sys_puts(": Is a directory\n", 0xC, 0x0);
+        return;
+    }
+    
+    // Read file
+    static char file_buf[4096];
+    mem_set(file_buf, 0, sizeof(file_buf));
+    
+    struct EXT2DriverRequest req = {
+        .buf = file_buf,
+        .name = name,
+        .name_len = (uint8_t)str_len(name),
+        .parent_inode = parent,
+        .buffer_size = sizeof(file_buf) - 1,
+        .is_directory = false
+    };
+    
+    if (sys_read(&req) != 0) {
+        sys_puts("grep: ", 0xC, 0x0);
+        sys_puts(filename, 0xC, 0x0);
+        sys_puts(": Cannot read file\n", 0xC, 0x0);
+        return;
+    }
+    
+    int pattern_len = str_len(pattern);
+    int line_num = 1;
+    char *line_start = file_buf;
+    
+    // Process file line by line
+    for (int i = 0; file_buf[i]; i++) {
+        if (file_buf[i] == '\n' || file_buf[i + 1] == '\0') {
+            // End of line
+            int line_len = (file_buf[i] == '\n') ? (int)(&file_buf[i] - line_start) : (int)(&file_buf[i] - line_start + 1);
+            
+            // Search for pattern in this line
+            bool found = false;
+            for (int j = 0; j <= line_len - pattern_len; j++) {
+                bool match = true;
+                for (int k = 0; k < pattern_len; k++) {
+                    char c1 = line_start[j + k];
+                    char c2 = pattern[k];
+                    if (case_insensitive) {
+                        if (c1 >= 'A' && c1 <= 'Z') c1 += 32;
+                        if (c2 >= 'A' && c2 <= 'Z') c2 += 32;
+                    }
+                    if (c1 != c2) {
+                        match = false;
+                        break;
+                    }
+                }
+                if (match) {
+                    found = true;
+                    break;
+                }
+            }
+            
+            if (found) {
+                // Print line number if requested
+                if (show_line_numbers) {
+                    print_num(line_num, 0xE, 0x0);
+                    sys_puts(":", 0x7, 0x0);
+                }
+                
+                // Print line with highlighted pattern
+                for (int j = 0; j < line_len; j++) {
+                    // Check if pattern starts here
+                    bool at_pattern = false;
+                    if (j <= line_len - pattern_len) {
+                        at_pattern = true;
+                        for (int k = 0; k < pattern_len; k++) {
+                            char c1 = line_start[j + k];
+                            char c2 = pattern[k];
+                            if (case_insensitive) {
+                                if (c1 >= 'A' && c1 <= 'Z') c1 += 32;
+                                if (c2 >= 'A' && c2 <= 'Z') c2 += 32;
+                            }
+                            if (c1 != c2) {
+                                at_pattern = false;
+                                break;
+                            }
+                        }
+                    }
+                    
+                    if (at_pattern) {
+                        // Print pattern in red/highlight
+                        for (int k = 0; k < pattern_len; k++) {
+                            char ch = line_start[j + k];
+                            sys_putchar(ch, 0xC, 0x0);  // Red for match
+                        }
+                        j += pattern_len - 1;
+                    } else {
+                        sys_putchar(line_start[j], 0xF, 0x0);
+                    }
+                }
+                sys_puts("\n", 0xF, 0x0);
+            }
+            
+            line_num++;
+            line_start = &file_buf[i + 1];
+        }
+    }
+}
+
+// whereis - locate a file
+static void cmd_whereis(char *args) {
+    if (!args || !args[0]) {
+        sys_puts("whereis: missing argument\n", 0xC, 0x0);
+        return;
+    }
+    
+    // Search in root and current directory
+    uint8_t type;
+    
+    // Check root
+    uint32_t inode = find_in_dir(1, args, str_len(args), &type);
+    if (inode != 0) {
+        sys_puts(args, 0xF, 0x0);
+        sys_puts(": /", 0xF, 0x0);
+        sys_puts(args, 0xF, 0x0);
+        sys_puts("\n", 0xF, 0x0);
+        return;
+    }
+    
+    // Check current directory
+    inode = find_in_dir(current_dir_inode, args, str_len(args), &type);
+    if (inode != 0) {
+        sys_puts(args, 0xF, 0x0);
+        sys_puts(": ", 0xF, 0x0);
+        sys_puts(current_path, 0xF, 0x0);
+        if (current_path[str_len(current_path)-1] != '/') sys_puts("/", 0xF, 0x0);
+        sys_puts(args, 0xF, 0x0);
+        sys_puts("\n", 0xF, 0x0);
+        return;
+    }
+    
+    sys_puts(args, 0xF, 0x0);
+    sys_puts(": not found\n", 0xC, 0x0);
+}
+
+// ps - list processes
+static void cmd_ps(void) {
+    static char ps_buf[1024];
+    mem_set(ps_buf, 0, sizeof(ps_buf));
+    
+    sys_puts("PID\tSTATE\t\tNAME\n", 0xE, 0x0);
+    sys_puts("---\t-----\t\t----\n", 0x7, 0x0);
+    
+    int32_t len = sys_ps(ps_buf, sizeof(ps_buf));
+    if (len > 0) {
+        sys_puts(ps_buf, 0xF, 0x0);
+    }
+}
+
+// kill - terminate a process
+static void cmd_kill(char *args) {
+    if (!args || !args[0]) {
+        sys_puts("kill: missing PID\n", 0xC, 0x0);
+        return;
+    }
+    
+    // Parse PID
+    uint32_t pid = 0;
+    for (int i = 0; args[i] >= '0' && args[i] <= '9'; i++) {
+        pid = pid * 10 + (args[i] - '0');
+    }
+    
+    if (pid == 0) {
+        sys_puts("kill: invalid PID\n", 0xC, 0x0);
+        return;
+    }
+    
+    if (pid == 1) {
+        sys_puts("kill: cannot kill shell (PID 1)\n", 0xC, 0x0);
+        return;
+    }
+    
+    int32_t result = sys_kill(pid);
+    if (result != 0) {
+        sys_puts("kill: failed to kill process ", 0xC, 0x0);
+        print_num(pid, 0xC, 0x0);
+        sys_puts("\n", 0xC, 0x0);
+    }
+}
+
+// exec - execute a program
+static void cmd_exec(char *args) {
+    if (!args || !args[0]) {
+        sys_puts("exec: missing program name\n", 0xC, 0x0);
+        return;
+    }
+    
+    // Check if file exists
+    uint8_t type;
+    uint32_t inode = find_in_dir(current_dir_inode, args, str_len(args), &type);
+    
+    if (inode == 0) {
+        // Try root directory
+        inode = find_in_dir(1, args, str_len(args), &type);
+    }
+    
+    if (inode == 0) {
+        sys_puts("exec: '", 0xC, 0x0);
+        sys_puts(args, 0xC, 0x0);
+        sys_puts("': not found\n", 0xC, 0x0);
+        return;
+    }
+    
+    if (type == EXT2_FT_DIR) {
+        sys_puts("exec: '", 0xC, 0x0);
+        sys_puts(args, 0xC, 0x0);
+        sys_puts("': is a directory\n", 0xC, 0x0);
+        return;
+    }
+    
+    // Create new process
+    struct EXT2DriverRequest req = {
+        .buf = (void *)0,
+        .name = args,
+        .name_len = (uint8_t)str_len(args),
+        .parent_inode = (inode == find_in_dir(current_dir_inode, args, str_len(args), &type)) ? current_dir_inode : 1,
+        .buffer_size = 0,
+        .is_directory = false
+    };
+    
+    uint32_t new_pid = sys_exec(&req);
+    if (new_pid != 0) {
+        sys_puts("[Process started: PID ", 0xA, 0x0);
+        print_num(new_pid, 0xA, 0x0);
+        sys_puts("]\n", 0xA, 0x0);
+    } else {
+        sys_puts("exec: failed to start process\n", 0xC, 0x0);
+    }
+}
+
+// clock - show system uptime
+static void cmd_clock(void) {
+    uint32_t ticks = sys_get_tick();
+    uint32_t seconds = ticks / 100;  // 100 Hz timer
+    uint32_t minutes = seconds / 60;
+    seconds = seconds % 60;
+    uint32_t hours = minutes / 60;
+    minutes = minutes % 60;
+    
+    sys_puts("System uptime: ", 0xF, 0x0);
+    print_num(hours, 0xE, 0x0);
+    sys_puts(":", 0xF, 0x0);
+    if (minutes < 10) sys_puts("0", 0xE, 0x0);
+    print_num(minutes, 0xE, 0x0);
+    sys_puts(":", 0xF, 0x0);
+    if (seconds < 10) sys_puts("0", 0xE, 0x0);
+    print_num(seconds, 0xE, 0x0);
+    sys_puts(" (", 0xF, 0x0);
+    print_num(ticks, 0x7, 0x0);
+    sys_puts(" ticks)\n", 0x7, 0x0);
+}
+
+// pwd - print working directory
+static void cmd_pwd(void) {
+    sys_puts(current_path, 0xF, 0x0);
+    sys_puts("\n", 0xF, 0x0);
+}
+
+// touch - create empty file or update timestamp
+static void cmd_touch(char *args) {
+    if (!args || !args[0]) {
+        sys_puts("touch: missing file operand\n", 0xC, 0x0);
+        return;
+    }
+    
+    // Check if already exists
+    if (find_in_dir(current_dir_inode, args, str_len(args), (uint8_t *)0) != 0) {
+        // File exists - in a real system we'd update timestamp
+        // For now, just silently succeed
+        return;
+    }
+    
+    // Create empty file
+    static char empty_content[1] = {'\0'};
+    struct EXT2DriverRequest req = {
+        .buf = empty_content,
+        .name = args,
+        .name_len = (uint8_t)str_len(args),
+        .parent_inode = current_dir_inode,
+        .buffer_size = 1,
+        .is_directory = false
+    };
+    
+    if (sys_write(&req) != 0) {
+        sys_puts("touch: cannot create '", 0xC, 0x0);
+        sys_puts(args, 0xC, 0x0);
+        sys_puts("'\n", 0xC, 0x0);
+    }
+}
+
+// echo - display text or write to file
+static void cmd_echo(char *args) {
+    if (!args || !args[0]) {
+        sys_puts("\n", 0xF, 0x0);
+        return;
+    }
+    
+    // Check for redirection (echo "text" > file)
+    char *text = args;
+    char *filename = (char *)0;
+    bool append = false;
+    
+    // Find > or >> operator
+    for (int i = 0; args[i]; i++) {
+        if (args[i] == '>') {
+            args[i] = '\0';  // Terminate text
+            
+            // Check for >> (append mode)
+            if (args[i+1] == '>') {
+                append = true;
+                filename = args + i + 2;
+            } else {
+                filename = args + i + 1;
+            }
+            
+            // Skip whitespace
+            while (*filename == ' ') filename++;
+            
+            // Trim trailing whitespace from text
+            int len = str_len(text);
+            while (len > 0 && text[len-1] == ' ') {
+                text[--len] = '\0';
+            }
+            break;
+        }
+    }
+    
+    // Handle quoted strings - remove quotes
+    if (text[0] == '"') {
+        text++;
+        int len = str_len(text);
+        if (len > 0 && text[len-1] == '"') {
+            text[len-1] = '\0';
+        }
+    }
+    
+    if (filename && filename[0]) {
+        // Write to file
+        static char file_buf[4096];
+        int content_len = str_len(text);
+        int offset = 0;
+        
+        // If appending, read existing content first
+        if (append) {
+            mem_set(file_buf, 0, sizeof(file_buf));
+            struct EXT2DriverRequest read_req = {
+                .buf = file_buf,
+                .name = filename,
+                .name_len = (uint8_t)str_len(filename),
+                .parent_inode = current_dir_inode,
+                .buffer_size = sizeof(file_buf) - content_len - 2,
+                .is_directory = false
+            };
+            if (sys_read(&read_req) == 0) {
+                offset = str_len(file_buf);
+            }
+        } else {
+            mem_set(file_buf, 0, sizeof(file_buf));
+        }
+        
+        // Copy new content
+        for (int i = 0; text[i] && (offset + i) < (int)sizeof(file_buf) - 2; i++) {
+            file_buf[offset + i] = text[i];
+        }
+        int total_len = offset + content_len;
+        
+        // Add newline
+        file_buf[total_len++] = '\n';
+        file_buf[total_len] = '\0';
+        
+        // Delete existing file if not appending (to overwrite)
+        if (!append) {
+            uint8_t type;
+            if (find_in_dir(current_dir_inode, filename, str_len(filename), &type) != 0) {
+                struct EXT2DriverRequest del_req = {
+                    .buf = (void *)0,
+                    .name = filename,
+                    .name_len = (uint8_t)str_len(filename),
+                    .parent_inode = current_dir_inode,
+                    .buffer_size = 0,
+                    .is_directory = false
+                };
+                sys_delete(&del_req);
+            }
+        } else {
+            // For append, also delete and rewrite
+            uint8_t type;
+            if (find_in_dir(current_dir_inode, filename, str_len(filename), &type) != 0) {
+                struct EXT2DriverRequest del_req = {
+                    .buf = (void *)0,
+                    .name = filename,
+                    .name_len = (uint8_t)str_len(filename),
+                    .parent_inode = current_dir_inode,
+                    .buffer_size = 0,
+                    .is_directory = false
+                };
+                sys_delete(&del_req);
+            }
+        }
+        
+        // Write new file
+        struct EXT2DriverRequest write_req = {
+            .buf = file_buf,
+            .name = filename,
+            .name_len = (uint8_t)str_len(filename),
+            .parent_inode = current_dir_inode,
+            .buffer_size = (uint32_t)total_len,
+            .is_directory = false
+        };
+        
+        if (sys_write(&write_req) != 0) {
+            sys_puts("echo: cannot write to '", 0xC, 0x0);
+            sys_puts(filename, 0xC, 0x0);
+            sys_puts("'\n", 0xC, 0x0);
+        }
+    } else {
+        // Just print to screen
+        sys_puts(text, 0xF, 0x0);
+        sys_puts("\n", 0xF, 0x0);
+    }
+}
+
+// man - display manual pages
+static void cmd_man(char *args) {
+    if (!args || !args[0]) {
+        sys_puts("What manual page do you want?\n", 0xE, 0x0);
+        sys_puts("Usage: man <command>\n", 0x7, 0x0);
+        return;
+    }
+    
+    sys_puts("\n", 0xF, 0x0);
+    
+    if (str_cmp(args, "cd") == 0) {
+        sys_puts("CD(1)", 0xE, 0x0);
+        sys_puts("                       Osaka Shell Manual                       ", 0x7, 0x0);
+        sys_puts("CD(1)\n\n", 0xE, 0x0);
+        sys_puts("NAME\n", 0xB, 0x0);
+        sys_puts("       cd - change the working directory\n\n", 0xF, 0x0);
+        sys_puts("SYNOPSIS\n", 0xB, 0x0);
+        sys_puts("       cd [DIRECTORY]\n\n", 0xF, 0x0);
+        sys_puts("DESCRIPTION\n", 0xB, 0x0);
+        sys_puts("       Change the current working directory to DIRECTORY.\n", 0xF, 0x0);
+        sys_puts("       If no DIRECTORY is given, changes to root (/).\n\n", 0xF, 0x0);
+        sys_puts("       The path may be absolute (starting with /) or relative.\n", 0xF, 0x0);
+        sys_puts("       Use '..' to go to parent directory.\n", 0xF, 0x0);
+        sys_puts("       Use '.' to refer to current directory.\n\n", 0xF, 0x0);
+        sys_puts("EXAMPLES\n", 0xB, 0x0);
+        sys_puts("       cd           # Go to root directory\n", 0x7, 0x0);
+        sys_puts("       cd /home     # Go to /home\n", 0x7, 0x0);
+        sys_puts("       cd ..        # Go to parent directory\n", 0x7, 0x0);
+        sys_puts("       cd ../..     # Go up two levels\n", 0x7, 0x0);
+        sys_puts("       cd foo/bar   # Go to foo/bar relative to current dir\n\n", 0x7, 0x0);
+    }
+    else if (str_cmp(args, "ls") == 0) {
+        sys_puts("LS(1)", 0xE, 0x0);
+        sys_puts("                       Osaka Shell Manual                       ", 0x7, 0x0);
+        sys_puts("LS(1)\n\n", 0xE, 0x0);
+        sys_puts("NAME\n", 0xB, 0x0);
+        sys_puts("       ls - list directory contents\n\n", 0xF, 0x0);
+        sys_puts("SYNOPSIS\n", 0xB, 0x0);
+        sys_puts("       ls [DIRECTORY]\n\n", 0xF, 0x0);
+        sys_puts("DESCRIPTION\n", 0xB, 0x0);
+        sys_puts("       List information about files in DIRECTORY.\n", 0xF, 0x0);
+        sys_puts("       If no DIRECTORY is given, lists current directory.\n\n", 0xF, 0x0);
+        sys_puts("       Directories are shown in ", 0xF, 0x0);
+        sys_puts("cyan", 0xB, 0x0);
+        sys_puts(" with a trailing /\n", 0xF, 0x0);
+        sys_puts("       Regular files are shown in white.\n\n", 0xF, 0x0);
+        sys_puts("EXAMPLES\n", 0xB, 0x0);
+        sys_puts("       ls           # List current directory\n", 0x7, 0x0);
+        sys_puts("       ls /         # List root directory\n", 0x7, 0x0);
+        sys_puts("       ls subdir    # List contents of subdir\n\n", 0x7, 0x0);
+    }
+    else if (str_cmp(args, "mkdir") == 0) {
+        sys_puts("MKDIR(1)", 0xE, 0x0);
+        sys_puts("                    Osaka Shell Manual                    ", 0x7, 0x0);
+        sys_puts("MKDIR(1)\n\n", 0xE, 0x0);
+        sys_puts("NAME\n", 0xB, 0x0);
+        sys_puts("       mkdir - make directories\n\n", 0xF, 0x0);
+        sys_puts("SYNOPSIS\n", 0xB, 0x0);
+        sys_puts("       mkdir DIRECTORY\n\n", 0xF, 0x0);
+        sys_puts("DESCRIPTION\n", 0xB, 0x0);
+        sys_puts("       Create the DIRECTORY if it does not already exist.\n\n", 0xF, 0x0);
+        sys_puts("EXAMPLES\n", 0xB, 0x0);
+        sys_puts("       mkdir test   # Create directory named 'test'\n", 0x7, 0x0);
+        sys_puts("       mkdir foo    # Create directory named 'foo'\n\n", 0x7, 0x0);
+    }
+    else if (str_cmp(args, "cat") == 0) {
+        sys_puts("CAT(1)", 0xE, 0x0);
+        sys_puts("                      Osaka Shell Manual                      ", 0x7, 0x0);
+        sys_puts("CAT(1)\n\n", 0xE, 0x0);
+        sys_puts("NAME\n", 0xB, 0x0);
+        sys_puts("       cat - concatenate and display files\n\n", 0xF, 0x0);
+        sys_puts("SYNOPSIS\n", 0xB, 0x0);
+        sys_puts("       cat FILE\n\n", 0xF, 0x0);
+        sys_puts("DESCRIPTION\n", 0xB, 0x0);
+        sys_puts("       Display the contents of FILE to standard output.\n\n", 0xF, 0x0);
+        sys_puts("EXAMPLES\n", 0xB, 0x0);
+        sys_puts("       cat readme.txt    # Display contents of readme.txt\n", 0x7, 0x0);
+        sys_puts("       cat /etc/config   # Display file with absolute path\n\n", 0x7, 0x0);
+    }
+    else if (str_cmp(args, "cp") == 0) {
+        sys_puts("CP(1)", 0xE, 0x0);
+        sys_puts("                       Osaka Shell Manual                       ", 0x7, 0x0);
+        sys_puts("CP(1)\n\n", 0xE, 0x0);
+        sys_puts("NAME\n", 0xB, 0x0);
+        sys_puts("       cp - copy files and directories\n\n", 0xF, 0x0);
+        sys_puts("SYNOPSIS\n", 0xB, 0x0);
+        sys_puts("       cp [-r] SOURCE DEST\n\n", 0xF, 0x0);
+        sys_puts("DESCRIPTION\n", 0xB, 0x0);
+        sys_puts("       Copy SOURCE file or directory to DEST.\n", 0xF, 0x0);
+        sys_puts("       Both SOURCE and DEST can be absolute or relative paths.\n\n", 0xF, 0x0);
+        sys_puts("OPTIONS\n", 0xB, 0x0);
+        sys_puts("       -r     Copy directories recursively\n\n", 0xF, 0x0);
+        sys_puts("EXAMPLES\n", 0xB, 0x0);
+        sys_puts("       cp file1 file2         # Copy file1 to file2\n", 0x7, 0x0);
+        sys_puts("       cp /src/a.txt b.txt    # Copy with absolute source\n", 0x7, 0x0);
+        sys_puts("       cp -r dir1 dir2        # Copy directory recursively\n\n", 0x7, 0x0);
+    }
+    else if (str_cmp(args, "mv") == 0) {
+        sys_puts("MV(1)", 0xE, 0x0);
+        sys_puts("                       Osaka Shell Manual                       ", 0x7, 0x0);
+        sys_puts("MV(1)\n\n", 0xE, 0x0);
+        sys_puts("NAME\n", 0xB, 0x0);
+        sys_puts("       mv - move or rename files\n\n", 0xF, 0x0);
+        sys_puts("SYNOPSIS\n", 0xB, 0x0);
+        sys_puts("       mv SOURCE DEST\n\n", 0xF, 0x0);
+        sys_puts("DESCRIPTION\n", 0xB, 0x0);
+        sys_puts("       Move SOURCE to DEST, or rename SOURCE to DEST.\n", 0xF, 0x0);
+        sys_puts("       Implemented as copy followed by delete.\n\n", 0xF, 0x0);
+        sys_puts("EXAMPLES\n", 0xB, 0x0);
+        sys_puts("       mv old.txt new.txt    # Rename file\n", 0x7, 0x0);
+        sys_puts("       mv file /dir/file     # Move to different directory\n\n", 0x7, 0x0);
+    }
+    else if (str_cmp(args, "rm") == 0) {
+        sys_puts("RM(1)", 0xE, 0x0);
+        sys_puts("                       Osaka Shell Manual                       ", 0x7, 0x0);
+        sys_puts("RM(1)\n\n", 0xE, 0x0);
+        sys_puts("NAME\n", 0xB, 0x0);
+        sys_puts("       rm - remove files or directories\n\n", 0xF, 0x0);
+        sys_puts("SYNOPSIS\n", 0xB, 0x0);
+        sys_puts("       rm [-r] FILE\n\n", 0xF, 0x0);
+        sys_puts("DESCRIPTION\n", 0xB, 0x0);
+        sys_puts("       Remove (delete) FILE.\n\n", 0xF, 0x0);
+        sys_puts("OPTIONS\n", 0xB, 0x0);
+        sys_puts("       -r     Remove directories (must be empty)\n\n", 0xF, 0x0);
+        sys_puts("EXAMPLES\n", 0xB, 0x0);
+        sys_puts("       rm file.txt     # Remove a file\n", 0x7, 0x0);
+        sys_puts("       rm -r mydir     # Remove an empty directory\n\n", 0x7, 0x0);
+    }
+    else if (str_cmp(args, "find") == 0) {
+        sys_puts("FIND(1)", 0xE, 0x0);
+        sys_puts("                     Osaka Shell Manual                     ", 0x7, 0x0);
+        sys_puts("FIND(1)\n\n", 0xE, 0x0);
+        sys_puts("NAME\n", 0xB, 0x0);
+        sys_puts("       find - search for files in a directory\n\n", 0xF, 0x0);
+        sys_puts("SYNOPSIS\n", 0xB, 0x0);
+        sys_puts("       find DIRECTORY [-name PATTERN]\n\n", 0xF, 0x0);
+        sys_puts("DESCRIPTION\n", 0xB, 0x0);
+        sys_puts("       Search for files in DIRECTORY.\n", 0xF, 0x0);
+        sys_puts("       If -name is specified, only show files matching PATTERN.\n\n", 0xF, 0x0);
+        sys_puts("EXAMPLES\n", 0xB, 0x0);
+        sys_puts("       find .              # List all files in current dir\n", 0x7, 0x0);
+        sys_puts("       find / -name txt    # Find files containing 'txt'\n\n", 0x7, 0x0);
+    }
+    else if (str_cmp(args, "grep") == 0) {
+        sys_puts("GREP(1)", 0xE, 0x0);
+        sys_puts("                     Osaka Shell Manual                     ", 0x7, 0x0);
+        sys_puts("GREP(1)\n\n", 0xE, 0x0);
+        sys_puts("NAME\n", 0xB, 0x0);
+        sys_puts("       grep - search for patterns in files\n\n", 0xF, 0x0);
+        sys_puts("SYNOPSIS\n", 0xB, 0x0);
+        sys_puts("       grep [-i] [-n] PATTERN FILE\n\n", 0xF, 0x0);
+        sys_puts("DESCRIPTION\n", 0xB, 0x0);
+        sys_puts("       Search for PATTERN in FILE and print matching lines.\n", 0xF, 0x0);
+        sys_puts("       Matching text is highlighted in red.\n\n", 0xF, 0x0);
+        sys_puts("OPTIONS\n", 0xB, 0x0);
+        sys_puts("       -i     Case insensitive search\n", 0xF, 0x0);
+        sys_puts("       -n     Show line numbers\n\n", 0xF, 0x0);
+        sys_puts("EXAMPLES\n", 0xB, 0x0);
+        sys_puts("       grep hello file.txt      # Find 'hello' in file.txt\n", 0x7, 0x0);
+        sys_puts("       grep -i HELLO file.txt   # Case insensitive search\n", 0x7, 0x0);
+        sys_puts("       grep -n error log.txt    # Show line numbers\n", 0x7, 0x0);
+        sys_puts("       grep \"two words\" file    # Search for phrase\n\n", 0x7, 0x0);
+    }
+    else if (str_cmp(args, "whereis") == 0) {
+        sys_puts("WHEREIS(1)", 0xE, 0x0);
+        sys_puts("                  Osaka Shell Manual                  ", 0x7, 0x0);
+        sys_puts("WHEREIS(1)\n\n", 0xE, 0x0);
+        sys_puts("NAME\n", 0xB, 0x0);
+        sys_puts("       whereis - locate a file\n\n", 0xF, 0x0);
+        sys_puts("SYNOPSIS\n", 0xB, 0x0);
+        sys_puts("       whereis NAME\n\n", 0xF, 0x0);
+        sys_puts("DESCRIPTION\n", 0xB, 0x0);
+        sys_puts("       Locate NAME in root and current directory.\n", 0xF, 0x0);
+        sys_puts("       Prints the full path if found.\n\n", 0xF, 0x0);
+        sys_puts("EXAMPLES\n", 0xB, 0x0);
+        sys_puts("       whereis shell    # Find 'shell' file\n\n", 0x7, 0x0);
+    }
+    else if (str_cmp(args, "pwd") == 0) {
+        sys_puts("PWD(1)", 0xE, 0x0);
+        sys_puts("                      Osaka Shell Manual                      ", 0x7, 0x0);
+        sys_puts("PWD(1)\n\n", 0xE, 0x0);
+        sys_puts("NAME\n", 0xB, 0x0);
+        sys_puts("       pwd - print working directory\n\n", 0xF, 0x0);
+        sys_puts("SYNOPSIS\n", 0xB, 0x0);
+        sys_puts("       pwd\n\n", 0xF, 0x0);
+        sys_puts("DESCRIPTION\n", 0xB, 0x0);
+        sys_puts("       Print the absolute path of the current working directory.\n\n", 0xF, 0x0);
+        sys_puts("EXAMPLES\n", 0xB, 0x0);
+        sys_puts("       pwd    # Output: /home/user (for example)\n\n", 0x7, 0x0);
+    }
+    else if (str_cmp(args, "ps") == 0) {
+        sys_puts("PS(1)", 0xE, 0x0);
+        sys_puts("                       Osaka Shell Manual                       ", 0x7, 0x0);
+        sys_puts("PS(1)\n\n", 0xE, 0x0);
+        sys_puts("NAME\n", 0xB, 0x0);
+        sys_puts("       ps - report process status\n\n", 0xF, 0x0);
+        sys_puts("SYNOPSIS\n", 0xB, 0x0);
+        sys_puts("       ps\n\n", 0xF, 0x0);
+        sys_puts("DESCRIPTION\n", 0xB, 0x0);
+        sys_puts("       Display information about active processes.\n", 0xF, 0x0);
+        sys_puts("       Shows PID, STATE, and NAME for each process.\n\n", 0xF, 0x0);
+        sys_puts("       Process states:\n", 0xF, 0x0);
+        sys_puts("       READY    - Ready to run, waiting for CPU\n", 0x7, 0x0);
+        sys_puts("       RUNNING  - Currently executing\n", 0x7, 0x0);
+        sys_puts("       BLOCKED  - Waiting for I/O or event\n", 0x7, 0x0);
+        sys_puts("       TERM     - Terminated, pending cleanup\n\n", 0x7, 0x0);
+    }
+    else if (str_cmp(args, "kill") == 0) {
+        sys_puts("KILL(1)", 0xE, 0x0);
+        sys_puts("                     Osaka Shell Manual                     ", 0x7, 0x0);
+        sys_puts("KILL(1)\n\n", 0xE, 0x0);
+        sys_puts("NAME\n", 0xB, 0x0);
+        sys_puts("       kill - terminate a process\n\n", 0xF, 0x0);
+        sys_puts("SYNOPSIS\n", 0xB, 0x0);
+        sys_puts("       kill PID\n\n", 0xF, 0x0);
+        sys_puts("DESCRIPTION\n", 0xB, 0x0);
+        sys_puts("       Terminate the process with the specified PID.\n", 0xF, 0x0);
+        sys_puts("       Cannot kill the shell process (PID 1).\n\n", 0xF, 0x0);
+        sys_puts("EXAMPLES\n", 0xB, 0x0);
+        sys_puts("       kill 2    # Terminate process with PID 2\n\n", 0x7, 0x0);
+    }
+    else if (str_cmp(args, "exec") == 0) {
+        sys_puts("EXEC(1)", 0xE, 0x0);
+        sys_puts("                     Osaka Shell Manual                     ", 0x7, 0x0);
+        sys_puts("EXEC(1)\n\n", 0xE, 0x0);
+        sys_puts("NAME\n", 0xB, 0x0);
+        sys_puts("       exec - execute a program\n\n", 0xF, 0x0);
+        sys_puts("SYNOPSIS\n", 0xB, 0x0);
+        sys_puts("       exec PROGRAM\n\n", 0xF, 0x0);
+        sys_puts("DESCRIPTION\n", 0xB, 0x0);
+        sys_puts("       Execute PROGRAM as a new process.\n", 0xF, 0x0);
+        sys_puts("       The program must be a valid executable file.\n", 0xF, 0x0);
+        sys_puts("       Returns the PID of the new process.\n\n", 0xF, 0x0);
+        sys_puts("EXAMPLES\n", 0xB, 0x0);
+        sys_puts("       exec myprogram    # Run 'myprogram'\n\n", 0x7, 0x0);
+    }
+    else if (str_cmp(args, "clock") == 0) {
+        sys_puts("CLOCK(1)", 0xE, 0x0);
+        sys_puts("                    Osaka Shell Manual                    ", 0x7, 0x0);
+        sys_puts("CLOCK(1)\n\n", 0xE, 0x0);
+        sys_puts("NAME\n", 0xB, 0x0);
+        sys_puts("       clock - display system uptime\n\n", 0xF, 0x0);
+        sys_puts("SYNOPSIS\n", 0xB, 0x0);
+        sys_puts("       clock\n\n", 0xF, 0x0);
+        sys_puts("DESCRIPTION\n", 0xB, 0x0);
+        sys_puts("       Display the system uptime in HH:MM:SS format.\n", 0xF, 0x0);
+        sys_puts("       Also shows total tick count (100 ticks = 1 second).\n\n", 0xF, 0x0);
+    }
+    else if (str_cmp(args, "clear") == 0) {
+        sys_puts("CLEAR(1)", 0xE, 0x0);
+        sys_puts("                    Osaka Shell Manual                    ", 0x7, 0x0);
+        sys_puts("CLEAR(1)\n\n", 0xE, 0x0);
+        sys_puts("NAME\n", 0xB, 0x0);
+        sys_puts("       clear - clear the terminal screen\n\n", 0xF, 0x0);
+        sys_puts("SYNOPSIS\n", 0xB, 0x0);
+        sys_puts("       clear\n\n", 0xF, 0x0);
+        sys_puts("DESCRIPTION\n", 0xB, 0x0);
+        sys_puts("       Clear all text from the terminal screen.\n", 0xF, 0x0);
+        sys_puts("       Cursor is reset to top-left corner.\n\n", 0xF, 0x0);
+    }
+    else if (str_cmp(args, "help") == 0) {
+        sys_puts("HELP(1)", 0xE, 0x0);
+        sys_puts("                     Osaka Shell Manual                     ", 0x7, 0x0);
+        sys_puts("HELP(1)\n\n", 0xE, 0x0);
+        sys_puts("NAME\n", 0xB, 0x0);
+        sys_puts("       help - display list of available commands\n\n", 0xF, 0x0);
+        sys_puts("SYNOPSIS\n", 0xB, 0x0);
+        sys_puts("       help\n\n", 0xF, 0x0);
+        sys_puts("DESCRIPTION\n", 0xB, 0x0);
+        sys_puts("       Show a brief summary of all available shell commands.\n", 0xF, 0x0);
+        sys_puts("       Use 'man <command>' for detailed information.\n\n", 0xF, 0x0);
+    }
+    else if (str_cmp(args, "touch") == 0) {
+        sys_puts("TOUCH(1)", 0xE, 0x0);
+        sys_puts("                    Osaka Shell Manual                    ", 0x7, 0x0);
+        sys_puts("TOUCH(1)\n\n", 0xE, 0x0);
+        sys_puts("NAME\n", 0xB, 0x0);
+        sys_puts("       touch - create an empty file\n\n", 0xF, 0x0);
+        sys_puts("SYNOPSIS\n", 0xB, 0x0);
+        sys_puts("       touch FILE\n\n", 0xF, 0x0);
+        sys_puts("DESCRIPTION\n", 0xB, 0x0);
+        sys_puts("       Create an empty FILE if it does not exist.\n", 0xF, 0x0);
+        sys_puts("       If FILE already exists, do nothing.\n\n", 0xF, 0x0);
+        sys_puts("EXAMPLES\n", 0xB, 0x0);
+        sys_puts("       touch newfile.txt    # Create empty file\n", 0x7, 0x0);
+        sys_puts("       touch test           # Create file named 'test'\n\n", 0x7, 0x0);
+    }
+    else if (str_cmp(args, "echo") == 0) {
+        sys_puts("ECHO(1)", 0xE, 0x0);
+        sys_puts("                     Osaka Shell Manual                     ", 0x7, 0x0);
+        sys_puts("ECHO(1)\n\n", 0xE, 0x0);
+        sys_puts("NAME\n", 0xB, 0x0);
+        sys_puts("       echo - display text or write to file\n\n", 0xF, 0x0);
+        sys_puts("SYNOPSIS\n", 0xB, 0x0);
+        sys_puts("       echo [TEXT]\n", 0xF, 0x0);
+        sys_puts("       echo TEXT > FILE\n", 0xF, 0x0);
+        sys_puts("       echo TEXT >> FILE\n\n", 0xF, 0x0);
+        sys_puts("DESCRIPTION\n", 0xB, 0x0);
+        sys_puts("       Display TEXT to screen, or write to FILE.\n\n", 0xF, 0x0);
+        sys_puts("       >   Write to file (overwrites existing content)\n", 0xF, 0x0);
+        sys_puts("       >>  Append to file (adds to existing content)\n\n", 0xF, 0x0);
+        sys_puts("       Text can be quoted with double quotes.\n\n", 0xF, 0x0);
+        sys_puts("EXAMPLES\n", 0xB, 0x0);
+        sys_puts("       echo hello           # Print 'hello' to screen\n", 0x7, 0x0);
+        sys_puts("       echo hello > f.txt   # Write 'hello' to f.txt\n", 0x7, 0x0);
+        sys_puts("       echo world >> f.txt  # Append 'world' to f.txt\n", 0x7, 0x0);
+        sys_puts("       echo \"hi there\"      # Print with spaces\n\n", 0x7, 0x0);
+    }
+    else if (str_cmp(args, "man") == 0) {
+        sys_puts("MAN(1)", 0xE, 0x0);
+        sys_puts("                      Osaka Shell Manual                      ", 0x7, 0x0);
+        sys_puts("MAN(1)\n\n", 0xE, 0x0);
+        sys_puts("NAME\n", 0xB, 0x0);
+        sys_puts("       man - display manual pages\n\n", 0xF, 0x0);
+        sys_puts("SYNOPSIS\n", 0xB, 0x0);
+        sys_puts("       man COMMAND\n\n", 0xF, 0x0);
+        sys_puts("DESCRIPTION\n", 0xB, 0x0);
+        sys_puts("       Display the manual page for COMMAND.\n", 0xF, 0x0);
+        sys_puts("       Manual pages include name, synopsis, description,\n", 0xF, 0x0);
+        sys_puts("       options (if any), and usage examples.\n\n", 0xF, 0x0);
+        sys_puts("AVAILABLE PAGES\n", 0xB, 0x0);
+        sys_puts("       cd, ls, mkdir, cat, cp, mv, rm, find, whereis, pwd,\n", 0x7, 0x0);
+        sys_puts("       touch, echo, ps, kill, exec, clock, clear, help, man\n\n", 0x7, 0x0);
+    }
+    else {
+        sys_puts("No manual entry for ", 0xC, 0x0);
+        sys_puts(args, 0xC, 0x0);
+        sys_puts("\n", 0xC, 0x0);
+    }
+}
+
+// help - show available commands
+static void cmd_help(void) {
+    sys_puts("\n", 0xF, 0x0);
+    sys_puts("Available commands:\n", 0xE, 0x0);
+    sys_puts("  ", 0xF, 0x0);
+    sys_puts("cd [dir]", 0xB, 0x0);
+    sys_puts("       - Change directory\n", 0x7, 0x0);
+    sys_puts("  ", 0xF, 0x0);
+    sys_puts("ls [dir]", 0xB, 0x0);
+    sys_puts("       - List directory contents\n", 0x7, 0x0);
+    sys_puts("  ", 0xF, 0x0);
+    sys_puts("mkdir <name>", 0xB, 0x0);
+    sys_puts("   - Create directory\n", 0x7, 0x0);
+    sys_puts("  ", 0xF, 0x0);
+    sys_puts("cat <file>", 0xB, 0x0);
+    sys_puts("     - Display file contents\n", 0x7, 0x0);
+    sys_puts("  ", 0xF, 0x0);
+    sys_puts("cp [-r] <src> <dst>", 0xB, 0x0);
+    sys_puts(" - Copy file/directory\n", 0x7, 0x0);
+    sys_puts("  ", 0xF, 0x0);
+    sys_puts("mv <src> <dst>", 0xB, 0x0);
+    sys_puts(" - Move/rename file\n", 0x7, 0x0);
+    sys_puts("  ", 0xF, 0x0);
+    sys_puts("rm [-r] <name>", 0xB, 0x0);
+    sys_puts(" - Remove file/directory\n", 0x7, 0x0);
+    sys_puts("  ", 0xF, 0x0);
+    sys_puts("find <dir> -name <pattern>", 0xB, 0x0);
+    sys_puts(" - Search files\n", 0x7, 0x0);
+    sys_puts("  ", 0xF, 0x0);
+    sys_puts("grep [-in] <pat> <file>", 0xB, 0x0);
+    sys_puts(" - Search in files\n", 0x7, 0x0);
+    sys_puts("  ", 0xF, 0x0);
+    sys_puts("whereis <name>", 0xB, 0x0);
+    sys_puts(" - Locate file\n", 0x7, 0x0);
+    sys_puts("  ", 0xF, 0x0);
+    sys_puts("pwd", 0xB, 0x0);
+    sys_puts("            - Print working directory\n", 0x7, 0x0);
+    sys_puts("  ", 0xF, 0x0);
+    sys_puts("touch <file>", 0xB, 0x0);
+    sys_puts("   - Create empty file\n", 0x7, 0x0);
+    sys_puts("  ", 0xF, 0x0);
+    sys_puts("echo [text] [>file]", 0xB, 0x0);
+    sys_puts(" - Print text or write to file\n", 0x7, 0x0);
+    sys_puts("  ", 0xF, 0x0);
+    sys_puts("ps", 0xB, 0x0);
+    sys_puts("             - List processes\n", 0x7, 0x0);
+    sys_puts("  ", 0xF, 0x0);
+    sys_puts("kill <pid>", 0xB, 0x0);
+    sys_puts("     - Terminate process\n", 0x7, 0x0);
+    sys_puts("  ", 0xF, 0x0);
+    sys_puts("exec <prog>", 0xB, 0x0);
+    sys_puts("    - Execute program\n", 0x7, 0x0);
+    sys_puts("  ", 0xF, 0x0);
+    sys_puts("clock", 0xB, 0x0);
+    sys_puts("          - Show system uptime\n", 0x7, 0x0);
+    sys_puts("  ", 0xF, 0x0);
+    sys_puts("clear", 0xB, 0x0);
+    sys_puts("          - Clear screen\n", 0x7, 0x0);
+    sys_puts("  ", 0xF, 0x0);
+    sys_puts("man <cmd>", 0xB, 0x0);
+    sys_puts("      - Show manual for command\n", 0x7, 0x0);
+    sys_puts("  ", 0xF, 0x0);
+    sys_puts("help", 0xB, 0x0);
+    sys_puts("           - Show this help\n", 0x7, 0x0);
+    sys_puts("\n", 0xF, 0x0);
+}
+
+// === Command parser ===
+
+static void execute_command(char *cmd) {
+    // Skip leading whitespace
+    while (*cmd == ' ') cmd++;
+    if (!*cmd) return;
+    
+    // Get command name
+    char *args = (char *)0;
+    for (int i = 0; cmd[i]; i++) {
+        if (cmd[i] == ' ') {
+            cmd[i] = '\0';
+            args = cmd + i + 1;
+            while (*args == ' ') args++;
+            break;
+        }
+    }
+    
+    // Dispatch command
+    if (str_cmp(cmd, "cd") == 0) cmd_cd(args);
+    else if (str_cmp(cmd, "ls") == 0) cmd_ls(args);
+    else if (str_cmp(cmd, "mkdir") == 0) cmd_mkdir(args);
+    else if (str_cmp(cmd, "cat") == 0) cmd_cat(args);
+    else if (str_cmp(cmd, "cp") == 0) cmd_cp(args);
+    else if (str_cmp(cmd, "mv") == 0) cmd_mv(args);
+    else if (str_cmp(cmd, "rm") == 0) cmd_rm(args);
+    else if (str_cmp(cmd, "find") == 0) cmd_find(args);
+    else if (str_cmp(cmd, "grep") == 0) cmd_grep(args);
+    else if (str_cmp(cmd, "whereis") == 0) cmd_whereis(args);
+    else if (str_cmp(cmd, "pwd") == 0) cmd_pwd();
+    else if (str_cmp(cmd, "touch") == 0) cmd_touch(args);
+    else if (str_cmp(cmd, "echo") == 0) cmd_echo(args);
+    else if (str_cmp(cmd, "ps") == 0) cmd_ps();
+    else if (str_cmp(cmd, "kill") == 0) cmd_kill(args);
+    else if (str_cmp(cmd, "exec") == 0) cmd_exec(args);
+    else if (str_cmp(cmd, "clock") == 0) cmd_clock();
+    else if (str_cmp(cmd, "clear") == 0) sys_clear();
+    else if (str_cmp(cmd, "help") == 0) cmd_help();
+    else if (str_cmp(cmd, "man") == 0) cmd_man(args);
+    else if (str_cmp(cmd, "exit") == 0) {
+        sys_puts("Cannot exit shell.\n", 0xE, 0x0);
+    }
+    else {
+        sys_puts("Unknown command: ", 0xC, 0x0);
+        sys_puts(cmd, 0xC, 0x0);
+        sys_puts("\nType 'help' for available commands.\n", 0x7, 0x0);
+    }
+}
+
+// === Main entry point ===
+
 int main(void) {
     sys_clear();
     
     // Welcome banner
     sys_puts("================================================================================", 0xB, 0x0);
-    sys_puts("                         TUGAS BESAR OS - OSAKA SHELL                          ", 0xE, 0x0);
+    sys_puts("                          TUGAS BESAR OS - OSAKA SHELL                         ", 0xE, 0x0);
     sys_puts("================================================================================", 0xB, 0x0);
-    sys_puts("\n\n", 0xF, 0x0);
+    sys_puts("\n", 0xF, 0x0);
     
     sys_puts("[OK] ", 0xA, 0x0);
     sys_puts("User mode initialized successfully!\n", 0xF, 0x0);
     
     sys_puts("[OK] ", 0xA, 0x0);
-    sys_puts("Syscall infrastructure working!\n\n", 0xF, 0x0);
+    sys_puts("File system ready!\n", 0xF, 0x0);
+    
+    sys_puts("[OK] ", 0xA, 0x0);
+    sys_puts("Process scheduler active!\n\n", 0xF, 0x0);
+    
+    sys_puts("Type 'help' for available commands.\n\n", 0x7, 0x0);
     
     // Activate keyboard
     sys_activate_keyboard();
@@ -24,15 +1859,19 @@ int main(void) {
     
     // Shell loop
     while (1) {
-        // Print prompt
+        // Print prompt with current directory
         sys_puts("osaka", 0xA, 0x0);
-        sys_puts(":/$ ", 0x7, 0x0);
+        sys_puts(":", 0x7, 0x0);
+        sys_puts(current_path, 0xB, 0x0);
+        sys_puts("$ ", 0x7, 0x0);
         
         // Read input
         buf_idx = 0;
+        mem_set(buf, 0, sizeof(buf));
+        
         while (1) {
             char c = sys_getchar();
-            if (c == 0) continue;  // No key
+            if (c == 0) continue;
             
             if (c == '\n') {
                 sys_putchar('\n', 0xF, 0x0);
@@ -40,6 +1879,7 @@ int main(void) {
             } else if (c == '\b') {
                 if (buf_idx > 0) {
                     buf_idx--;
+                    buf[buf_idx] = '\0';
                     sys_putchar('\b', 0xF, 0x0);
                 }
             } else if (c >= 32 && c < 127 && buf_idx < 255) {
@@ -49,11 +1889,9 @@ int main(void) {
         }
         buf[buf_idx] = '\0';
         
-        // Echo command
+        // Execute command
         if (buf_idx > 0) {
-            sys_puts("Command: ", 0x7, 0x0);
-            sys_puts(buf, 0xE, 0x0);
-            sys_puts("\n", 0xF, 0x0);
+            execute_command(buf);
         }
     }
     

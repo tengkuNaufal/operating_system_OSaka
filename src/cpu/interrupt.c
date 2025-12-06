@@ -11,6 +11,8 @@
 #include "header/driver/keyboard.h"
 #include "header/driver/disk.h"
 #include "header/filesystem/ext2.h"
+#include "header/process/process.h"
+#include "header/scheduler/scheduler.h"
 
 // Syscall numbers
 #define SYSCALL_READ        0
@@ -26,6 +28,11 @@
 #define SYSCALL_SET_CURSOR  10
 #define SYSCALL_GET_CURSOR  11
 #define SYSCALL_TERMINATE   12
+#define SYSCALL_EXEC        13
+#define SYSCALL_GETPID      14
+#define SYSCALL_GET_TICK    15
+#define SYSCALL_PS          16
+#define SYSCALL_KILL        17
 
 // Define _interrupt_tss_entry in interrupt.c. Hanya satu definisi entry TSS yang diperlukan untuk seluruh sistem.
 // Definisi TSS ini diperlukan untuk System Calls.
@@ -178,10 +185,91 @@ static void syscall_handler(struct InterruptFrame *frame) {
             break;
         }
         case SYSCALL_TERMINATE: {
-            // Terminate user program - for now just halt
-            // In a real OS, this would switch to another process
-            syscall_puts("\n[KERNEL] Program terminated.\n", 0xE, 0x0);
-            while (1) { __asm__("hlt"); }
+            // Terminate current process and switch to another
+            process_exit(0);
+            // The scheduler will handle cleanup on next tick
+            break;
+        }
+        case SYSCALL_EXEC: {
+            // Execute a new program: arg1 = pointer to EXT2DriverRequest
+            struct EXT2DriverRequest *req = (struct EXT2DriverRequest *)arg1;
+            uint32_t new_pid = process_create(*req);
+            retval = (int32_t)new_pid;
+            break;
+        }
+        case SYSCALL_GETPID: {
+            // Get current process ID
+            retval = (int32_t)current_process_pid;
+            break;
+        }
+        case SYSCALL_GET_TICK: {
+            // Get system tick count
+            retval = (int32_t)scheduler_get_tick_count();
+            break;
+        }
+        case SYSCALL_PS: {
+            // List processes: arg1 = buffer, arg2 = buffer_size
+            // Returns process info in buffer
+            char *buf = (char *)arg1;
+            uint32_t buf_size = arg2;
+            uint32_t offset = 0;
+            
+            for (int i = 0; i < MAX_PROCESS_COUNT && offset < buf_size - 64; i++) {
+                if (process_table[i].state != PROCESS_STATE_EMPTY) {
+                    struct ProcessControlBlock *p = &process_table[i];
+                    // Format: PID STATE NAME\n
+                    
+                    // PID
+                    char pid_str[8];
+                    int pid = p->pid;
+                    int idx = 0;
+                    if (pid == 0) pid_str[idx++] = '0';
+                    else {
+                        char tmp[8];
+                        int t = 0;
+                        while (pid > 0) {
+                            tmp[t++] = '0' + (pid % 10);
+                            pid /= 10;
+                        }
+                        while (t > 0) pid_str[idx++] = tmp[--t];
+                    }
+                    pid_str[idx] = '\0';
+                    
+                    // Copy PID
+                    for (int j = 0; pid_str[j] && offset < buf_size - 32; j++) {
+                        buf[offset++] = pid_str[j];
+                    }
+                    buf[offset++] = '\t';
+                    
+                    // State
+                    const char *states[] = {"EMPTY", "READY", "RUNNING", "BLOCKED", "TERM"};
+                    const char *state_str = states[p->state < 5 ? p->state : 0];
+                    for (int j = 0; state_str[j] && offset < buf_size - 16; j++) {
+                        buf[offset++] = state_str[j];
+                    }
+                    buf[offset++] = '\t';
+                    
+                    // Name
+                    for (int j = 0; p->name[j] && j < PROCESS_NAME_LENGTH && offset < buf_size - 2; j++) {
+                        buf[offset++] = p->name[j];
+                    }
+                    buf[offset++] = '\n';
+                }
+            }
+            buf[offset] = '\0';
+            retval = (int32_t)offset;
+            break;
+        }
+        case SYSCALL_KILL: {
+            // Kill a process: arg1 = pid
+            uint32_t target_pid = arg1;
+            if (target_pid == 1) {
+                retval = -1;  // Can't kill shell
+            } else if (process_destroy(target_pid)) {
+                retval = 0;
+            } else {
+                retval = -1;
+            }
             break;
         }
         default:
@@ -400,8 +488,8 @@ void main_interrupt_handler(struct InterruptFrame frame) {
 
         /* === IRQ: Timer === */
         case PIC1_OFFSET + IRQ_TIMER:
-            // TODO: tambahkan handler timer (misal: scheduler tick)
-    
+            // Call scheduler tick for preemptive multitasking
+            scheduler_tick(&frame);
             pic_ack(IRQ_TIMER);
             break;
 

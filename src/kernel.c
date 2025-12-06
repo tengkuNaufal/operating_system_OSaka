@@ -11,31 +11,45 @@
 #include "header/driver/disk.h"
 #include "header/memory/paging.h"
 #include "header/filesystem/ext2.h"
+#include "header/process/process.h"
+#include "header/scheduler/scheduler.h"
 
 #define FB_COLS 80
 #define FB_ROWS 25
 
 void kernel_setup(void) {
+    // === Stage 1: Core CPU Setup ===
     load_gdt(&_gdt_gdtr);
     pic_remap();
     initialize_idt();
-    activate_keyboard_interrupt();
+    
+    // === Stage 2: Display & Keyboard ===
     framebuffer_clear();
     framebuffer_set_cursor(0, 0);
+    activate_keyboard_interrupt();
+    
+    // === Stage 3: File System ===
     initialize_filesystem_ext2();
-    gdt_install_tss();
-    set_tss_register();
-
-    // Allocate first 4 MiB virtual memory (0x0 - 0x3FFFFF) for user code and data
+    
+    // === Stage 4: Memory for first user process ===
+    // Allocate first 4 MiB virtual memory (0x0 - 0x3FFFFF) for shell code and data
     paging_allocate_user_page_frame(&_paging_kernel_page_directory, (uint8_t*) 0);
     
-    // Allocate second 4 MiB page (0x400000 - 0x7FFFFF) for future expansion
-    // Note: User stack starts at 0x3FFFFC (top of first 4MB) and grows downward,
-    // so it stays within the first page. This second page is reserved for heap/extra space.
+    // Allocate second 4 MiB page (0x400000 - 0x7FFFFF) for additional processes
     paging_allocate_user_page_frame(&_paging_kernel_page_directory, (uint8_t*) 0x400000);
-
-    // Load shell into memory
-    // Root directory inode is 1 (created in create_ext2)
+    
+    // === Stage 5: TSS for user mode ===
+    gdt_install_tss();
+    set_tss_register();
+    
+    // === Stage 6: Process Management ===
+    process_init();
+    
+    // === Stage 7: Scheduler ===
+    scheduler_init();
+    
+    // === Stage 8: Load and register shell process ===
+    // Load shell into memory at 0x0
     struct EXT2DriverRequest request = {
         .buf                   = (uint8_t*) 0,
         .name                  = "shell",
@@ -46,14 +60,62 @@ void kernel_setup(void) {
     };
     int8_t read_result = read(request);
     if (read_result != 0) {
-        // Read failed - halt
+        // Read failed - show error and halt
+        framebuffer_write(0, 0, 'E', 0xC, 0x0);
+        framebuffer_write(0, 1, 'R', 0xC, 0x0);
+        framebuffer_write(0, 2, 'R', 0xC, 0x0);
+        framebuffer_write(0, 3, ':', 0xC, 0x0);
+        framebuffer_write(0, 4, ' ', 0xC, 0x0);
+        framebuffer_write(0, 5, 'S', 0xC, 0x0);
+        framebuffer_write(0, 6, 'H', 0xC, 0x0);
+        framebuffer_write(0, 7, 'E', 0xC, 0x0);
+        framebuffer_write(0, 8, 'L', 0xC, 0x0);
+        framebuffer_write(0, 9, 'L', 0xC, 0x0);
         while (true);
     }
-
-    // Set TSS $esp pointer and jump into shell
+    
+    // Create shell as first process (PID 1)
+    // This sets up the process control block but doesn't run it yet
+    struct ProcessControlBlock *shell_pcb = &process_table[0];
+    shell_pcb->pid = 1;
+    shell_pcb->parent_pid = 0;
+    memcpy(shell_pcb->name, "shell", 6);
+    shell_pcb->state = PROCESS_STATE_RUNNING;
+    
+    extern struct PageDirectory _paging_kernel_page_directory;
+    shell_pcb->page_directory = &_paging_kernel_page_directory;
+    shell_pcb->virtual_addr_start = (void *)0;
+    shell_pcb->virtual_addr_end = (void *)(0x400000 - 4);
+    
+    // Setup initial context (will be loaded on iret)
+    shell_pcb->context.gs = GDT_USER_DATA_SEGMENT_SELECTOR | 0x3;
+    shell_pcb->context.fs = GDT_USER_DATA_SEGMENT_SELECTOR | 0x3;
+    shell_pcb->context.es = GDT_USER_DATA_SEGMENT_SELECTOR | 0x3;
+    shell_pcb->context.ds = GDT_USER_DATA_SEGMENT_SELECTOR | 0x3;
+    shell_pcb->context.user_esp = 0x400000 - 4;
+    shell_pcb->context.user_ss = GDT_USER_DATA_SEGMENT_SELECTOR | 0x3;
+    shell_pcb->context.eip = 0;
+    shell_pcb->context.cs = GDT_USER_CODE_SEGMENT_SELECTOR | 0x3;
+    shell_pcb->context.eflags = 0x202;
+    
+    shell_pcb->time_quantum = DEFAULT_TIME_QUANTUM;
+    shell_pcb->total_cpu_time = 0;
+    shell_pcb->current_working_dir = 1;
+    
+    current_process_pid = 1;
+    process_count = 1;
+    
+    // Enable scheduler (preemptive multitasking starts after iret)
+    scheduler_enable();
+    
+    // === Stage 9: Jump to user mode ===
+    // Set TSS kernel stack pointer for this process
     set_tss_kernel_current_stack();
+    
+    // Execute shell - transfers control to user mode
     kernel_execute_user_program((uint8_t*) 0);
 
+    // Should never reach here
     while (true);
 }
 
