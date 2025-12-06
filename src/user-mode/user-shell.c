@@ -38,6 +38,108 @@ static void mem_cpy(void *dest, const void *src, int size) {
     for (int i = 0; i < size; i++) d[i] = s[i];
 }
 
+// === Simple Heap Allocator ===
+// Heap starts at 1MB mark (well after shell binary) and can grow up to ~3MB
+// Uses a simple free list with first-fit allocation
+
+#define HEAP_START      0x100000    // 1 MB
+#define HEAP_END        0x380000    // ~3.5 MB (leave room for stack)
+#define HEAP_BLOCK_MAGIC 0xABCD1234
+
+struct HeapBlock {
+    uint32_t magic;         // Magic number to detect corruption
+    uint32_t size;          // Size of data area (not including header)
+    uint32_t is_free;       // 1 if free, 0 if allocated
+    struct HeapBlock *next; // Next block in list
+};
+
+static struct HeapBlock *heap_head = (struct HeapBlock *)0;
+static uint32_t heap_initialized = 0;
+
+static void heap_init(void) {
+    if (heap_initialized) return;
+    
+    heap_head = (struct HeapBlock *)HEAP_START;
+    heap_head->magic = HEAP_BLOCK_MAGIC;
+    heap_head->size = HEAP_END - HEAP_START - sizeof(struct HeapBlock);
+    heap_head->is_free = 1;
+    heap_head->next = (struct HeapBlock *)0;
+    heap_initialized = 1;
+}
+
+static void *heap_alloc(uint32_t size) {
+    if (!heap_initialized) heap_init();
+    if (size == 0) return (void *)0;
+    
+    // Align size to 8 bytes
+    size = (size + 7) & ~7;
+    
+    struct HeapBlock *block = heap_head;
+    
+    // First-fit search
+    while (block != (struct HeapBlock *)0) {
+        if (block->magic != HEAP_BLOCK_MAGIC) {
+            // Heap corruption detected
+            return (void *)0;
+        }
+        
+        if (block->is_free && block->size >= size) {
+            // Found a suitable block
+            
+            // Split block if there's enough space for a new block
+            if (block->size >= size + sizeof(struct HeapBlock) + 16) {
+                struct HeapBlock *new_block = (struct HeapBlock *)((uint8_t *)block + sizeof(struct HeapBlock) + size);
+                new_block->magic = HEAP_BLOCK_MAGIC;
+                new_block->size = block->size - size - sizeof(struct HeapBlock);
+                new_block->is_free = 1;
+                new_block->next = block->next;
+                
+                block->size = size;
+                block->next = new_block;
+            }
+            
+            block->is_free = 0;
+            return (void *)((uint8_t *)block + sizeof(struct HeapBlock));
+        }
+        
+        block = block->next;
+    }
+    
+    return (void *)0;  // Out of memory
+}
+
+static void heap_free(void *ptr) {
+    if (ptr == (void *)0) return;
+    
+    struct HeapBlock *block = (struct HeapBlock *)((uint8_t *)ptr - sizeof(struct HeapBlock));
+    
+    if (block->magic != HEAP_BLOCK_MAGIC) {
+        // Invalid pointer or heap corruption
+        return;
+    }
+    
+    block->is_free = 1;
+    
+    // Coalesce with next block if it's free
+    if (block->next != (struct HeapBlock *)0 && block->next->is_free) {
+        block->size += sizeof(struct HeapBlock) + block->next->size;
+        block->next = block->next->next;
+    }
+    
+    // Coalesce with previous block (requires traversal)
+    struct HeapBlock *prev = (struct HeapBlock *)0;
+    struct HeapBlock *curr = heap_head;
+    while (curr != (struct HeapBlock *)0 && curr != block) {
+        prev = curr;
+        curr = curr->next;
+    }
+    
+    if (prev != (struct HeapBlock *)0 && prev->is_free) {
+        prev->size += sizeof(struct HeapBlock) + block->size;
+        prev->next = block->next;
+    }
+}
+
 // === Global state ===
 
 static uint32_t current_dir_inode = 1;  // Root directory
@@ -771,7 +873,14 @@ static void cmd_mv(char *args) {
     }
 }
 
-// find - search for files
+// find - recursive search for files using heap allocation
+// Work item for iterative traversal
+struct FindWorkItem {
+    uint32_t inode;
+    char path[128];
+    struct FindWorkItem *next;
+};
+
 static void cmd_find(char *args) {
     char *search_dir = (char *)".";
     char *search_name = (char *)0;
@@ -782,7 +891,6 @@ static void cmd_find(char *args) {
         for (int i = 0; args[i]; i++) {
             if (args[i] == ' ' && args[i+1] == '-' && args[i+2] == 'n') {
                 args[i] = '\0';
-                // Find the actual name after -name
                 int j = i + 1;
                 while (args[j] && args[j] != ' ') j++;
                 while (args[j] == ' ') j++;
@@ -792,73 +900,121 @@ static void cmd_find(char *args) {
         }
     }
     
-    // Resolve the search directory
+    // Resolve starting directory
     uint8_t type;
-    uint32_t dir_inode = resolve_path(search_dir, &type);
-    if (dir_inode == 0 || type != EXT2_FT_DIR) {
+    uint32_t start_inode = resolve_path(search_dir, &type);
+    if (start_inode == 0 || type != EXT2_FT_DIR) {
         sys_puts("find: '", 0xC, 0x0);
         sys_puts(search_dir, 0xC, 0x0);
         sys_puts("': No such directory\n", 0xC, 0x0);
         return;
     }
     
-    // List all entries in directory
-    static char dir_buf[4096];
-    struct EXT2DriverRequest req = {
-        .buf = dir_buf,
-        .name = (char *)"",
-        .name_len = 0,
-        .parent_inode = dir_inode,
-        .buffer_size = sizeof(dir_buf),
-        .is_directory = true
-    };
+    // Print starting directory
+    sys_puts(search_dir, 0xB, 0x0);
+    sys_puts("/\n", 0xB, 0x0);
     
-    if (sys_read_dir(&req) != 0) {
-        sys_puts("find: cannot read directory\n", 0xC, 0x0);
+    // Create work queue using heap
+    struct FindWorkItem *queue = (struct FindWorkItem *)heap_alloc(sizeof(struct FindWorkItem));
+    if (!queue) {
+        sys_puts("find: out of memory\n", 0xC, 0x0);
+        return;
+    }
+    queue->inode = start_inode;
+    str_cpy(queue->path, search_dir);
+    queue->next = (struct FindWorkItem *)0;
+    
+    // Allocate directory buffer on heap
+    char *dir_buf = (char *)heap_alloc(4096);
+    if (!dir_buf) {
+        heap_free(queue);
+        sys_puts("find: out of memory\n", 0xC, 0x0);
         return;
     }
     
-    uint32_t offset = 0;
-    while (offset < sizeof(dir_buf)) {
-        struct DirEntry *e = (struct DirEntry *)(dir_buf + offset);
-        if (e->inode == 0 || e->rec_len == 0) break;
+    // Process queue iteratively (BFS)
+    while (queue != (struct FindWorkItem *)0) {
+        // Pop from queue
+        struct FindWorkItem *current = queue;
+        queue = queue->next;
         
-        char *name = get_entry_name(e);
-        char name_buf[64];
-        int nlen = (e->name_len < 63) ? e->name_len : 63;
-        for (int i = 0; i < nlen; i++) name_buf[i] = name[i];
-        name_buf[nlen] = '\0';
+        // Read directory
+        struct EXT2DriverRequest req = {
+            .buf = dir_buf,
+            .name = (char *)"",
+            .name_len = 0,
+            .parent_inode = current->inode,
+            .buffer_size = 4096,
+            .is_directory = true
+        };
         
-        // Skip . and ..
-        if (str_cmp(name_buf, ".") == 0 || str_cmp(name_buf, "..") == 0) {
-            offset += e->rec_len;
-            continue;
-        }
-        
-        // Check if matches search pattern
-        bool show = true;
-        if (search_name && search_name[0]) {
-            show = false;
-            // Simple substring match
-            int name_len = str_len(name_buf);
-            int pattern_len = str_len(search_name);
-            for (int i = 0; i <= name_len - pattern_len; i++) {
-                if (str_ncmp(name_buf + i, search_name, pattern_len) == 0) {
-                    show = true;
-                    break;
+        if (sys_read_dir(&req) == 0) {
+            uint32_t offset = 0;
+            while (offset < 4096) {
+                struct DirEntry *e = (struct DirEntry *)(dir_buf + offset);
+                if (e->inode == 0 || e->rec_len == 0) break;
+                
+                char *name = get_entry_name(e);
+                char name_buf[64];
+                int nlen = (e->name_len < 63) ? e->name_len : 63;
+                for (int i = 0; i < nlen; i++) name_buf[i] = name[i];
+                name_buf[nlen] = '\0';
+                
+                // Skip . and ..
+                if (str_cmp(name_buf, ".") == 0 || str_cmp(name_buf, "..") == 0) {
+                    offset += e->rec_len;
+                    continue;
                 }
+                
+                // Build full path
+                char full_path[128];
+                int plen = str_len(current->path);
+                if (plen > 100) plen = 100;
+                for (int i = 0; i < plen; i++) full_path[i] = current->path[i];
+                int pos = plen;
+                if (pos > 0 && full_path[pos-1] != '/') full_path[pos++] = '/';
+                for (int i = 0; name_buf[i] && pos < 126; i++) full_path[pos++] = name_buf[i];
+                full_path[pos] = '\0';
+                
+                // Check pattern match
+                bool show = true;
+                if (search_name && search_name[0]) {
+                    show = false;
+                    int name_len = str_len(name_buf);
+                    int pattern_len = str_len(search_name);
+                    for (int i = 0; i <= name_len - pattern_len; i++) {
+                        if (str_ncmp(name_buf + i, search_name, pattern_len) == 0) {
+                            show = true;
+                            break;
+                        }
+                    }
+                }
+                
+                if (show) {
+                    sys_puts(full_path, 0xF, 0x0);
+                    if (e->file_type == EXT2_FT_DIR) sys_puts("/", 0xB, 0x0);
+                    sys_puts("\n", 0xF, 0x0);
+                }
+                
+                // Add subdirectories to queue
+                if (e->file_type == EXT2_FT_DIR) {
+                    struct FindWorkItem *new_item = (struct FindWorkItem *)heap_alloc(sizeof(struct FindWorkItem));
+                    if (new_item) {
+                        new_item->inode = e->inode;
+                        str_cpy(new_item->path, full_path);
+                        new_item->next = queue;
+                        queue = new_item;
+                    }
+                }
+                
+                offset += e->rec_len;
             }
         }
         
-        if (show) {
-            sys_puts(search_dir, 0xF, 0x0);
-            sys_puts("/", 0xF, 0x0);
-            sys_puts(name_buf, 0xF, 0x0);
-            sys_puts("\n", 0xF, 0x0);
-        }
-        
-        offset += e->rec_len;
+        heap_free(current);
     }
+    
+    heap_free(dir_buf);
 }
 
 // grep - search for pattern in file(s)
@@ -1058,40 +1214,134 @@ static void cmd_grep(char *args) {
     }
 }
 
-// whereis - locate a file
+// whereis - recursively locate a file using heap allocation
+struct WhereisWorkItem {
+    uint32_t inode;
+    char path[64];
+    struct WhereisWorkItem *next;
+};
+
 static void cmd_whereis(char *args) {
     if (!args || !args[0]) {
         sys_puts("whereis: missing argument\n", 0xC, 0x0);
         return;
     }
     
-    // Search in root and current directory
-    uint8_t type;
+    sys_puts(args, 0xE, 0x0);
+    sys_puts(":\n", 0xE, 0x0);
     
-    // Check root
-    uint32_t inode = find_in_dir(1, args, str_len(args), &type);
-    if (inode != 0) {
-        sys_puts(args, 0xF, 0x0);
-        sys_puts(": /", 0xF, 0x0);
-        sys_puts(args, 0xF, 0x0);
-        sys_puts("\n", 0xF, 0x0);
+    int found = 0;
+    int target_len = str_len(args);
+    
+    // Create work queue starting from root
+    struct WhereisWorkItem *queue = (struct WhereisWorkItem *)heap_alloc(sizeof(struct WhereisWorkItem));
+    if (!queue) {
+        sys_puts("  out of memory\n", 0xC, 0x0);
+        return;
+    }
+    queue->inode = 1;  // Start from root
+    queue->path[0] = '\0';
+    queue->next = (struct WhereisWorkItem *)0;
+    
+    // Allocate directory buffer
+    char *dir_buf = (char *)heap_alloc(4096);
+    if (!dir_buf) {
+        heap_free(queue);
+        sys_puts("  out of memory\n", 0xC, 0x0);
         return;
     }
     
-    // Check current directory
-    inode = find_in_dir(current_dir_inode, args, str_len(args), &type);
-    if (inode != 0) {
-        sys_puts(args, 0xF, 0x0);
-        sys_puts(": ", 0xF, 0x0);
-        sys_puts(current_path, 0xF, 0x0);
-        if (current_path[str_len(current_path)-1] != '/') sys_puts("/", 0xF, 0x0);
-        sys_puts(args, 0xF, 0x0);
-        sys_puts("\n", 0xF, 0x0);
-        return;
+    // Process queue iteratively
+    while (queue != (struct WhereisWorkItem *)0) {
+        struct WhereisWorkItem *current = queue;
+        queue = queue->next;
+        
+        struct EXT2DriverRequest req = {
+            .buf = dir_buf,
+            .name = (char *)"",
+            .name_len = 0,
+            .parent_inode = current->inode,
+            .buffer_size = 4096,
+            .is_directory = true
+        };
+        
+        if (sys_read_dir(&req) == 0) {
+            uint32_t offset = 0;
+            while (offset < 4096) {
+                struct DirEntry *e = (struct DirEntry *)(dir_buf + offset);
+                if (e->inode == 0 || e->rec_len == 0) break;
+                
+                char *name = get_entry_name(e);
+                char name_buf[64];
+                int nlen = (e->name_len < 63) ? e->name_len : 63;
+                for (int i = 0; i < nlen; i++) name_buf[i] = name[i];
+                name_buf[nlen] = '\0';
+                
+                // Skip . and ..
+                if (str_cmp(name_buf, ".") == 0 || str_cmp(name_buf, "..") == 0) {
+                    offset += e->rec_len;
+                    continue;
+                }
+                
+                // Build path
+                char full_path[64];
+                int plen = str_len(current->path);
+                if (plen > 40) plen = 40;
+                for (int i = 0; i < plen; i++) full_path[i] = current->path[i];
+                int pos = plen;
+                full_path[pos++] = '/';
+                for (int i = 0; name_buf[i] && pos < 62; i++) full_path[pos++] = name_buf[i];
+                full_path[pos] = '\0';
+                
+                // Check for match (exact or substring)
+                bool match = false;
+                if (str_cmp(name_buf, args) == 0) {
+                    match = true;
+                } else {
+                    int name_len = str_len(name_buf);
+                    for (int i = 0; i <= name_len - target_len; i++) {
+                        if (str_ncmp(name_buf + i, args, target_len) == 0) {
+                            match = true;
+                            break;
+                        }
+                    }
+                }
+                
+                if (match) {
+                    sys_puts("  ", 0xF, 0x0);
+                    sys_puts(full_path, 0xF, 0x0);
+                    if (e->file_type == EXT2_FT_DIR) sys_puts("/", 0xB, 0x0);
+                    sys_puts("\n", 0xF, 0x0);
+                    found++;
+                }
+                
+                // Add subdirectories to queue
+                if (e->file_type == EXT2_FT_DIR) {
+                    struct WhereisWorkItem *new_item = (struct WhereisWorkItem *)heap_alloc(sizeof(struct WhereisWorkItem));
+                    if (new_item) {
+                        new_item->inode = e->inode;
+                        str_cpy(new_item->path, full_path);
+                        new_item->next = queue;
+                        queue = new_item;
+                    }
+                }
+                
+                offset += e->rec_len;
+            }
+        }
+        
+        heap_free(current);
     }
     
-    sys_puts(args, 0xF, 0x0);
-    sys_puts(": not found\n", 0xC, 0x0);
+    heap_free(dir_buf);
+    
+    if (found == 0) {
+        sys_puts("  (not found)\n", 0xC, 0x0);
+    } else {
+        sys_puts("  ", 0x7, 0x0);
+        print_num(found, 0x7, 0x0);
+        sys_puts(" match(es) found\n", 0x7, 0x0);
+    }
 }
 
 // ps - list processes
