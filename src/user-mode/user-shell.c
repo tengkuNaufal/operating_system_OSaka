@@ -189,6 +189,7 @@ static void print_num(uint32_t n, uint8_t fg, uint8_t bg) {
 // Find an entry in a directory by name, returns inode or 0
 static uint32_t find_in_dir(uint32_t dir_inode, const char *name, int name_len, uint8_t *out_type) {
     static char dir_buf[4096];
+    mem_set(dir_buf, 0, sizeof(dir_buf));  // Clear buffer
     
     struct EXT2DriverRequest req = {
         .buf = dir_buf,
@@ -204,17 +205,20 @@ static uint32_t find_in_dir(uint32_t dir_inode, const char *name, int name_len, 
     uint32_t offset = 0;
     while (offset < sizeof(dir_buf)) {
         struct DirEntry *e = (struct DirEntry *)(dir_buf + offset);
-        if (e->inode == 0 || e->rec_len == 0) break;
+        if (e->rec_len == 0) break;  // Only break on invalid rec_len
         
-        char *ename = get_entry_name(e);
-        if ((int)e->name_len == name_len) {
-            int match = 1;
-            for (int i = 0; i < name_len; i++) {
-                if (ename[i] != name[i]) { match = 0; break; }
-            }
-            if (match) {
-                if (out_type) *out_type = e->file_type;
-                return e->inode;
+        // Skip deleted entries but continue searching
+        if (e->inode != 0) {
+            char *ename = get_entry_name(e);
+            if ((int)e->name_len == name_len) {
+                int match = 1;
+                for (int i = 0; i < name_len; i++) {
+                    if (ename[i] != name[i]) { match = 0; break; }
+                }
+                if (match) {
+                    if (out_type) *out_type = e->file_type;
+                    return e->inode;
+                }
             }
         }
         offset += e->rec_len;
@@ -371,6 +375,8 @@ static void cmd_ls(char *args) {
     }
     
     static char dir_buf[4096];
+    mem_set(dir_buf, 0, sizeof(dir_buf));  // Clear buffer before use
+    
     struct EXT2DriverRequest req = {
         .buf = dir_buf,
         .name = (char *)"",
@@ -389,30 +395,33 @@ static void cmd_ls(char *args) {
     int count = 0;
     while (offset < sizeof(dir_buf)) {
         struct DirEntry *e = (struct DirEntry *)(dir_buf + offset);
-        if (e->inode == 0 || e->rec_len == 0) break;
+        if (e->rec_len == 0) break;  // Only break on invalid rec_len
         
-        char *name = get_entry_name(e);
-        char name_buf[64];
-        int nlen = (e->name_len < 63) ? e->name_len : 63;
-        for (int i = 0; i < nlen; i++) name_buf[i] = name[i];
-        name_buf[nlen] = '\0';
-        
-        // Color based on type
-        uint8_t color = 0xF;  // White for files
-        if (e->file_type == EXT2_FT_DIR) color = 0xB;  // Cyan for directories
-        
-        sys_puts(name_buf, color, 0x0);
-        
-        // Add / suffix for directories
-        if (e->file_type == EXT2_FT_DIR) {
-            sys_puts("/", color, 0x0);
+        // Skip deleted entries (inode == 0) but continue iterating
+        if (e->inode != 0) {
+            char *name = get_entry_name(e);
+            char name_buf[64];
+            int nlen = (e->name_len < 63) ? e->name_len : 63;
+            for (int i = 0; i < nlen; i++) name_buf[i] = name[i];
+            name_buf[nlen] = '\0';
+            
+            // Color based on type
+            uint8_t color = 0xF;  // White for files
+            if (e->file_type == EXT2_FT_DIR) color = 0xB;  // Cyan for directories
+            
+            sys_puts(name_buf, color, 0x0);
+            
+            // Add / suffix for directories
+            if (e->file_type == EXT2_FT_DIR) {
+                sys_puts("/", color, 0x0);
+            }
+            
+            sys_puts("  ", 0xF, 0x0);
+            count++;
+            
+            // Newline every 4 items
+            if (count % 4 == 0) sys_puts("\n", 0xF, 0x0);
         }
-        
-        sys_puts("  ", 0xF, 0x0);
-        count++;
-        
-        // Newline every 4 items
-        if (count % 4 == 0) sys_puts("\n", 0xF, 0x0);
         
         offset += e->rec_len;
     }
@@ -420,33 +429,140 @@ static void cmd_ls(char *args) {
     if (count % 4 != 0) sys_puts("\n", 0xF, 0x0);
 }
 
-// mkdir - make directory
+// mkdir - make directory (supports paths like mkdir a/b/c)
 static void cmd_mkdir(char *args) {
     if (!args || !args[0]) {
         sys_puts("mkdir: missing operand\n", 0xC, 0x0);
         return;
     }
     
-    // Check if already exists
-    if (find_in_dir(current_dir_inode, args, str_len(args), (uint8_t *)0) != 0) {
-        sys_puts("mkdir: cannot create directory '", 0xC, 0x0);
-        sys_puts(args, 0xC, 0x0);
-        sys_puts("': File exists\n", 0xC, 0x0);
+    // Check for -p flag (create parents - always enabled for path mode)
+    if (args[0] == '-' && args[1] == 'p') {
+        args += 2;
+        while (*args == ' ') args++;
+    }
+    
+    // Check if path contains slashes - if so, need to create parent directories
+    bool has_path = false;
+    for (int i = 0; args[i]; i++) {
+        if (args[i] == '/') {
+            has_path = true;
+            break;
+        }
+    }
+    
+    if (!has_path) {
+        // Simple case: just create in current directory
+        if (find_in_dir(current_dir_inode, args, str_len(args), (uint8_t *)0) != 0) {
+            sys_puts("mkdir: cannot create directory '", 0xC, 0x0);
+            sys_puts(args, 0xC, 0x0);
+            sys_puts("': File exists\n", 0xC, 0x0);
+            return;
+        }
+        
+        struct EXT2DriverRequest req = {
+            .buf = (void *)0,
+            .name = args,
+            .name_len = (uint8_t)str_len(args),
+            .parent_inode = current_dir_inode,
+            .buffer_size = 0,
+            .is_directory = true
+        };
+        
+        int8_t result = sys_write(&req);
+        if (result != 0) {
+            sys_puts("mkdir: failed to create directory\n", 0xC, 0x0);
+        }
         return;
     }
     
-    struct EXT2DriverRequest req = {
-        .buf = (void *)0,
-        .name = args,
-        .name_len = (uint8_t)str_len(args),
-        .parent_inode = current_dir_inode,
-        .buffer_size = 0,  // 0 = create directory
-        .is_directory = true
-    };
+    // Path mode: create each directory along the path
+    static char path_copy[256];
+    str_cpy(path_copy, args);
     
-    int8_t result = sys_write(&req);
-    if (result != 0) {
-        sys_puts("mkdir: failed to create directory\n", 0xC, 0x0);
+    uint32_t parent_inode;
+    int start_idx = 0;
+    
+    // Check if absolute or relative path
+    if (path_copy[0] == '/') {
+        parent_inode = 1;  // Root
+        start_idx = 1;
+    } else {
+        parent_inode = current_dir_inode;
+    }
+    
+    int i = start_idx;
+    while (path_copy[i]) {
+        // Find end of current component
+        int comp_start = i;
+        while (path_copy[i] && path_copy[i] != '/') i++;
+        
+        if (comp_start == i) {
+            // Empty component (double slash)
+            i++;
+            continue;
+        }
+        
+        // Temporarily null-terminate this component
+        char saved = path_copy[i];
+        path_copy[i] = '\0';
+        char *comp_name = path_copy + comp_start;
+        
+        // Skip . and ..
+        if (str_cmp(comp_name, ".") == 0) {
+            path_copy[i] = saved;
+            if (saved) i++;
+            continue;
+        } else if (str_cmp(comp_name, "..") == 0) {
+            // Go up - need to find parent inode
+            // For simplicity, just error out for now
+            path_copy[i] = saved;
+            if (saved) i++;
+            continue;
+        }
+        
+        // Check if this directory exists
+        uint8_t type;
+        uint32_t existing = find_in_dir(parent_inode, comp_name, str_len(comp_name), &type);
+        
+        if (existing != 0) {
+            // Already exists
+            if (type != EXT2_FT_DIR) {
+                sys_puts("mkdir: cannot create '", 0xC, 0x0);
+                sys_puts(args, 0xC, 0x0);
+                sys_puts("': Not a directory\n", 0xC, 0x0);
+                return;
+            }
+            parent_inode = existing;
+        } else {
+            // Need to create this directory
+            struct EXT2DriverRequest req = {
+                .buf = (void *)0,
+                .name = comp_name,
+                .name_len = (uint8_t)str_len(comp_name),
+                .parent_inode = parent_inode,
+                .buffer_size = 0,
+                .is_directory = true
+            };
+            
+            int8_t result = sys_write(&req);
+            if (result != 0) {
+                sys_puts("mkdir: cannot create directory '", 0xC, 0x0);
+                sys_puts(comp_name, 0xC, 0x0);
+                sys_puts("'\n", 0xC, 0x0);
+                return;
+            }
+            
+            // Get the new directory's inode
+            parent_inode = find_in_dir(parent_inode, comp_name, str_len(comp_name), &type);
+            if (parent_inode == 0) {
+                sys_puts("mkdir: internal error\n", 0xC, 0x0);
+                return;
+            }
+        }
+        
+        path_copy[i] = saved;
+        if (saved) i++;
     }
 }
 
@@ -518,9 +634,49 @@ static void cmd_cat(char *args) {
     sys_puts("\n", 0xF, 0x0);
 }
 
-// Helper function to copy a single file
-static int copy_single_file(uint32_t src_parent, const char *src_name, 
-                           uint32_t dst_parent, const char *dst_name) {
+// Helper to get Y/N confirmation from user
+static bool get_confirmation(void) {
+    char c;
+    while (1) {
+        c = sys_getchar();
+        if (c == 'y' || c == 'Y') {
+            sys_puts("y\n", 0xF, 0x0);
+            return true;
+        }
+        if (c == 'n' || c == 'N' || c == '\n') {
+            sys_puts("n\n", 0xF, 0x0);
+            return false;
+        }
+    }
+}
+
+// Helper function to copy a single file (with optional overwrite check)
+static int copy_single_file_ex(uint32_t src_parent, const char *src_name, 
+                              uint32_t dst_parent, const char *dst_name,
+                              bool check_overwrite) {
+    // Check if destination exists
+    uint8_t dst_type;
+    if (check_overwrite && find_in_dir(dst_parent, dst_name, str_len(dst_name), &dst_type) != 0) {
+        sys_puts("cp: overwrite '", 0xE, 0x0);
+        sys_puts(dst_name, 0xE, 0x0);
+        sys_puts("'? (y/n) ", 0xE, 0x0);
+        
+        if (!get_confirmation()) {
+            return 1;  // Skipped
+        }
+        
+        // Delete existing file first
+        struct EXT2DriverRequest del_req = {
+            .buf = (void *)0,
+            .name = (char *)dst_name,
+            .name_len = (uint8_t)str_len(dst_name),
+            .parent_inode = dst_parent,
+            .buffer_size = 0,
+            .is_directory = (dst_type == EXT2_FT_DIR)
+        };
+        sys_delete(&del_req);
+    }
+    
     static char file_buf[4096];
     mem_set(file_buf, 0, sizeof(file_buf));
     
@@ -554,9 +710,16 @@ static int copy_single_file(uint32_t src_parent, const char *src_name,
     return sys_write(&write_req);
 }
 
+// Helper function to copy a single file (legacy - no overwrite check)
+static int copy_single_file(uint32_t src_parent, const char *src_name, 
+                           uint32_t dst_parent, const char *dst_name) {
+    return copy_single_file_ex(src_parent, src_name, dst_parent, dst_name, false);
+}
+
 // Recursive directory copy helper
 static void copy_directory_recursive(uint32_t src_inode, uint32_t dst_parent, const char *dst_name) {
     static char dir_buf[4096];
+    mem_set(dir_buf, 0, sizeof(dir_buf));  // Clear buffer
     
     // Create destination directory
     struct EXT2DriverRequest mkdir_req = {
@@ -596,26 +759,26 @@ static void copy_directory_recursive(uint32_t src_inode, uint32_t dst_parent, co
     uint32_t offset = 0;
     while (offset < sizeof(dir_buf)) {
         struct DirEntry *e = (struct DirEntry *)(dir_buf + offset);
-        if (e->inode == 0 || e->rec_len == 0) break;
+        if (e->rec_len == 0) break;
         
-        char *name = get_entry_name(e);
-        char name_buf[64];
-        int nlen = (e->name_len < 63) ? e->name_len : 63;
-        for (int i = 0; i < nlen; i++) name_buf[i] = name[i];
-        name_buf[nlen] = '\0';
-        
-        // Skip . and ..
-        if (str_cmp(name_buf, ".") == 0 || str_cmp(name_buf, "..") == 0) {
-            offset += e->rec_len;
-            continue;
-        }
-        
-        if (e->file_type == EXT2_FT_DIR) {
-            // Recursively copy subdirectory
-            copy_directory_recursive(e->inode, new_dir_inode, name_buf);
-        } else {
-            // Copy file
-            copy_single_file(src_inode, name_buf, new_dir_inode, name_buf);
+        // Skip deleted entries
+        if (e->inode != 0) {
+            char *name = get_entry_name(e);
+            char name_buf[64];
+            int nlen = (e->name_len < 63) ? e->name_len : 63;
+            for (int i = 0; i < nlen; i++) name_buf[i] = name[i];
+            name_buf[nlen] = '\0';
+            
+            // Skip . and ..
+            if (str_cmp(name_buf, ".") != 0 && str_cmp(name_buf, "..") != 0) {
+                if (e->file_type == EXT2_FT_DIR) {
+                    // Recursively copy subdirectory
+                    copy_directory_recursive(e->inode, new_dir_inode, name_buf);
+                } else {
+                    // Copy file
+                    copy_single_file(src_inode, name_buf, new_dir_inode, name_buf);
+                }
+            }
         }
         
         offset += e->rec_len;
@@ -629,11 +792,23 @@ static void cmd_cp(char *args) {
         return;
     }
     
-    // Check for -r flag (recursive)
+    // Check for flags: -r (recursive), -i (interactive/confirm overwrite)
     bool recursive = false;
-    if (args[0] == '-' && args[1] == 'r') {
-        recursive = true;
-        args += 2;
+    bool interactive = true;  // Default to ask for confirmation
+    
+    while (args[0] == '-') {
+        if (args[1] == 'r') {
+            recursive = true;
+            args += 2;
+        } else if (args[1] == 'i') {
+            interactive = true;
+            args += 2;
+        } else if (args[1] == 'f') {
+            interactive = false;  // Force - no confirmation
+            args += 2;
+        } else {
+            break;
+        }
         while (*args == ' ') args++;
     }
     
@@ -722,16 +897,145 @@ static void cmd_cp(char *args) {
     }
     
     if (src_type == EXT2_FT_DIR) {
+        // Check if destination directory already exists
+        uint8_t dst_type;
+        if (interactive && find_in_dir(dst_parent, dst_name, str_len(dst_name), &dst_type) != 0) {
+            sys_puts("cp: directory '", 0xE, 0x0);
+            sys_puts(dst_name, 0xE, 0x0);
+            sys_puts("' already exists. Overwrite? (y/n) ", 0xE, 0x0);
+            
+            if (!get_confirmation()) {
+                sys_puts("cp: skipped\n", 0x7, 0x0);
+                return;
+            }
+        }
         // Recursive directory copy
         copy_directory_recursive(src_inode, dst_parent, dst_name);
     } else {
-        // Copy single file
-        if (copy_single_file(src_parent, src_name, dst_parent, dst_name) != 0) {
+        // Copy single file with overwrite check
+        int result = copy_single_file_ex(src_parent, src_name, dst_parent, dst_name, interactive);
+        if (result == -1) {
             sys_puts("cp: cannot create '", 0xC, 0x0);
             sys_puts(dst, 0xC, 0x0);
             sys_puts("'\n", 0xC, 0x0);
         }
     }
+}
+
+// Work item for recursive rm
+struct RmWorkItem {
+    uint32_t parent_inode;
+    uint32_t inode;
+    char name[64];
+    uint8_t file_type;
+    struct RmWorkItem *next;
+};
+
+// Helper to delete directory contents recursively using heap
+static bool rm_recursive(uint32_t dir_inode, uint32_t parent_inode, const char *dir_name) {
+    // Build a list of all items to delete (depth-first, so we can delete in reverse)
+    struct RmWorkItem *delete_list = (struct RmWorkItem *)0;
+    struct RmWorkItem *queue = (struct RmWorkItem *)heap_alloc(sizeof(struct RmWorkItem));
+    
+    if (!queue) {
+        sys_puts("rm: out of memory\n", 0xC, 0x0);
+        return false;
+    }
+    
+    queue->parent_inode = parent_inode;
+    queue->inode = dir_inode;
+    str_cpy(queue->name, dir_name);
+    queue->file_type = EXT2_FT_DIR;
+    queue->next = (struct RmWorkItem *)0;
+    
+    // Allocate directory buffer
+    char *dir_buf = (char *)heap_alloc(4096);
+    if (!dir_buf) {
+        heap_free(queue);
+        sys_puts("rm: out of memory\n", 0xC, 0x0);
+        return false;
+    }
+    
+    // BFS to collect all items
+    while (queue != (struct RmWorkItem *)0) {
+        struct RmWorkItem *current = queue;
+        queue = queue->next;
+        
+        // Add current to delete list (prepend so directories come after their contents)
+        current->next = delete_list;
+        delete_list = current;
+        
+        // If it's a directory, read its contents
+        if (current->file_type == EXT2_FT_DIR) {
+            struct EXT2DriverRequest req = {
+                .buf = dir_buf,
+                .name = (char *)"",
+                .name_len = 0,
+                .parent_inode = current->inode,
+                .buffer_size = 4096,
+                .is_directory = true
+            };
+            
+            if (sys_read_dir(&req) == 0) {
+                uint32_t offset = 0;
+                while (offset < 4096) {
+                    struct DirEntry *e = (struct DirEntry *)(dir_buf + offset);
+                    if (e->rec_len == 0) break;
+                    
+                    // Skip deleted entries
+                    if (e->inode != 0) {
+                        char *name = get_entry_name(e);
+                        char name_buf[64];
+                        int nlen = (e->name_len < 63) ? e->name_len : 63;
+                        for (int i = 0; i < nlen; i++) name_buf[i] = name[i];
+                        name_buf[nlen] = '\0';
+                        
+                        // Skip . and ..
+                        if (str_cmp(name_buf, ".") != 0 && str_cmp(name_buf, "..") != 0) {
+                            // Add to queue
+                            struct RmWorkItem *item = (struct RmWorkItem *)heap_alloc(sizeof(struct RmWorkItem));
+                            if (item) {
+                                item->parent_inode = current->inode;
+                                item->inode = e->inode;
+                                str_cpy(item->name, name_buf);
+                                item->file_type = e->file_type;
+                                item->next = queue;
+                                queue = item;
+                            }
+                        }
+                    }
+                    
+                    offset += e->rec_len;
+                }
+            }
+        }
+    }
+    
+    heap_free(dir_buf);
+    
+    // Now delete all items (files first, then directories since list is reversed)
+    bool success = true;
+    while (delete_list != (struct RmWorkItem *)0) {
+        struct RmWorkItem *item = delete_list;
+        delete_list = delete_list->next;
+        
+        struct EXT2DriverRequest del_req = {
+            .buf = (void *)0,
+            .name = item->name,
+            .name_len = (uint8_t)str_len(item->name),
+            .parent_inode = item->parent_inode,
+            .buffer_size = 0,
+            .is_directory = (item->file_type == EXT2_FT_DIR)
+        };
+        
+        if (sys_delete(&del_req) != 0) {
+            success = false;
+        }
+        
+        heap_free(item);
+    }
+    
+    return success;
 }
 
 // rm - remove file or directory
@@ -741,11 +1045,20 @@ static void cmd_rm(char *args) {
         return;
     }
     
-    // Check for -r flag (recursive)
+    // Check for flags: -r (recursive), -f (force, no confirmation)
     bool recursive = false;
-    if (args[0] == '-' && args[1] == 'r') {
-        recursive = true;
-        args += 2;
+    bool force = false;
+    
+    while (args[0] == '-') {
+        if (args[1] == 'r') {
+            recursive = true;
+            args += 2;
+        } else if (args[1] == 'f') {
+            force = true;
+            args += 2;
+        } else {
+            break;
+        }
         while (*args == ' ') args++;
     }
     
@@ -772,9 +1085,10 @@ static void cmd_rm(char *args) {
         name = args + last_slash + 1;
     }
     
-    // Check type
+    // Check type and get inode
     uint8_t type;
-    if (find_in_dir(parent, name, str_len(name), &type) == 0) {
+    uint32_t target_inode = find_in_dir(parent, name, str_len(name), &type);
+    if (target_inode == 0) {
         sys_puts("rm: cannot remove '", 0xC, 0x0);
         sys_puts(args, 0xC, 0x0);
         sys_puts("': No such file\n", 0xC, 0x0);
@@ -788,89 +1102,322 @@ static void cmd_rm(char *args) {
         return;
     }
     
-    struct EXT2DriverRequest req = {
-        .buf = (void *)0,
-        .name = name,
-        .name_len = (uint8_t)str_len(name),
-        .parent_inode = parent,
-        .buffer_size = 0,
-        .is_directory = (type == EXT2_FT_DIR)
-    };
+    // For directories, check if non-empty and ask for confirmation
+    if (type == EXT2_FT_DIR && !force) {
+        // Check if directory has contents
+        char *check_buf = (char *)heap_alloc(4096);
+        if (check_buf) {
+            struct EXT2DriverRequest req = {
+                .buf = check_buf,
+                .name = (char *)"",
+                .name_len = 0,
+                .parent_inode = target_inode,
+                .buffer_size = 4096,
+                .is_directory = true
+            };
+            
+            bool has_contents = false;
+            if (sys_read_dir(&req) == 0) {
+                uint32_t offset = 0;
+                while (offset < 4096) {
+                    struct DirEntry *e = (struct DirEntry *)(check_buf + offset);
+                    if (e->rec_len == 0) break;
+                    
+                    // Skip deleted entries
+                    if (e->inode != 0) {
+                        char *ename = get_entry_name(e);
+                        // Skip . and ..
+                        bool is_dot = (e->name_len == 1 && ename[0] == '.');
+                        bool is_dotdot = (e->name_len == 2 && ename[0] == '.' && ename[1] == '.');
+                        if (!is_dot && !is_dotdot) {
+                            has_contents = true;
+                            break;
+                        }
+                    }
+                    offset += e->rec_len;
+                }
+            }
+            heap_free(check_buf);
+            
+            if (has_contents) {
+                sys_puts("rm: directory '", 0xE, 0x0);
+                sys_puts(name, 0xE, 0x0);
+                sys_puts("' is not empty. Remove anyway? (y/n) ", 0xE, 0x0);
+                
+                if (!get_confirmation()) {
+                    sys_puts("rm: skipped\n", 0x7, 0x0);
+                    return;
+                }
+            }
+        }
+        
+        // Use recursive delete
+        if (!rm_recursive(target_inode, parent, name)) {
+            sys_puts("rm: some files could not be removed\n", 0xC, 0x0);
+        }
+        return;
+    }
     
-    int8_t result = sys_delete(&req);
-    if (result != 0) {
-        if (result == 2) {
-            sys_puts("rm: cannot remove '", 0xC, 0x0);
-            sys_puts(args, 0xC, 0x0);
-            sys_puts("': Directory not empty\n", 0xC, 0x0);
-        } else {
+    // For files or forced/empty directories, just delete directly
+    if (type == EXT2_FT_DIR && recursive) {
+        // Use recursive delete for directories
+        if (!rm_recursive(target_inode, parent, name)) {
+            sys_puts("rm: some files could not be removed\n", 0xC, 0x0);
+        }
+    } else {
+        // Simple file delete
+        struct EXT2DriverRequest req = {
+            .buf = (void *)0,
+            .name = name,
+            .name_len = (uint8_t)str_len(name),
+            .parent_inode = parent,
+            .buffer_size = 0,
+            .is_directory = false
+        };
+        
+        int8_t result = sys_delete(&req);
+        if (result != 0) {
             sys_puts("rm: failed to remove\n", 0xC, 0x0);
         }
     }
 }
 
-// mv - move/rename file
+// mv - move/rename file or directory (rewritten from scratch)
 static void cmd_mv(char *args) {
     if (!args || !args[0]) {
         sys_puts("mv: missing file operand\n", 0xC, 0x0);
         return;
     }
     
-    // Parse source and destination
-    char *src = args;
-    char *dst = (char *)0;
+    // Allocate buffers on heap to avoid any static buffer issues
+    char *src_path = (char *)heap_alloc(128);
+    char *dst_path = (char *)heap_alloc(128);
+    char *file_buf = (char *)heap_alloc(4096);
     
-    for (int i = 0; args[i]; i++) {
-        if (args[i] == ' ') {
-            args[i] = '\0';
-            dst = args + i + 1;
-            while (*dst == ' ') dst++;
-            break;
-        }
-    }
-    
-    if (!dst || !dst[0]) {
-        sys_puts("mv: missing destination operand\n", 0xC, 0x0);
+    if (!src_path || !dst_path || !file_buf) {
+        if (src_path) heap_free(src_path);
+        if (dst_path) heap_free(dst_path);
+        if (file_buf) heap_free(file_buf);
+        sys_puts("mv: out of memory\n", 0xC, 0x0);
         return;
     }
     
-    // Copy then delete (simple implementation)
-    // Save original args
-    static char src_copy[128], dst_copy[128];
-    str_cpy(src_copy, src);
-    str_cpy(dst_copy, dst);
+    // Clear buffers
+    mem_set(src_path, 0, 128);
+    mem_set(dst_path, 0, 128);
+    mem_set(file_buf, 0, 4096);
     
-    // Reconstruct args for cp
-    static char cp_args[260];
-    str_cpy(cp_args, src_copy);
-    int len = str_len(cp_args);
-    cp_args[len++] = ' ';
-    str_cpy(cp_args + len, dst_copy);
+    // Parse source and destination
+    int i = 0, j = 0;
     
-    cmd_cp(cp_args);
+    // Copy source path
+    while (args[i] && args[i] != ' ' && j < 127) {
+        src_path[j++] = args[i++];
+    }
+    src_path[j] = '\0';
     
-    // Check if copy succeeded by verifying destination exists
-    uint8_t type;
+    // Skip spaces
+    while (args[i] == ' ') i++;
     
-    uint32_t dst_parent = current_dir_inode;
-    char *dst_name = dst_copy;
+    // Copy destination path
+    j = 0;
+    while (args[i] && args[i] != ' ' && j < 127) {
+        dst_path[j++] = args[i++];
+    }
+    dst_path[j] = '\0';
+    
+    if (dst_path[0] == '\0') {
+        sys_puts("mv: missing destination operand\n", 0xC, 0x0);
+        heap_free(src_path);
+        heap_free(dst_path);
+        heap_free(file_buf);
+        return;
+    }
+    
+    // Find source parent and name
+    uint32_t src_parent = current_dir_inode;
+    char *src_name = src_path;
     int last_slash = -1;
-    for (int i = 0; dst_copy[i]; i++) {
-        if (dst_copy[i] == '/') last_slash = i;
+    for (int k = 0; src_path[k]; k++) {
+        if (src_path[k] == '/') last_slash = k;
     }
-    
-    static char path_buf[256];
     if (last_slash >= 0) {
-        for (int i = 0; i < last_slash; i++) path_buf[i] = dst_copy[i];
-        path_buf[last_slash] = '\0';
-        dst_parent = resolve_path(path_buf, &type);
-        dst_name = dst_copy + last_slash + 1;
+        src_path[last_slash] = '\0';
+        uint8_t t;
+        if (last_slash == 0) {
+            src_parent = 1;  // Root
+        } else {
+            src_parent = resolve_path(src_path, &t);
+        }
+        src_name = src_path + last_slash + 1;
+        if (src_parent == 0) {
+            sys_puts("mv: cannot stat source\n", 0xC, 0x0);
+            heap_free(src_path);
+            heap_free(dst_path);
+            heap_free(file_buf);
+            return;
+        }
     }
     
-    if (find_in_dir(dst_parent, dst_name, str_len(dst_name), &type) != 0) {
-        // Delete source
-        cmd_rm(src_copy);
+    // Check source exists
+    uint8_t src_type;
+    uint32_t src_inode = find_in_dir(src_parent, src_name, str_len(src_name), &src_type);
+    if (src_inode == 0) {
+        sys_puts("mv: cannot stat '", 0xC, 0x0);
+        sys_puts(src_name, 0xC, 0x0);
+        sys_puts("': No such file\n", 0xC, 0x0);
+        heap_free(src_path);
+        heap_free(dst_path);
+        heap_free(file_buf);
+        return;
     }
+    
+    // Find destination parent and name
+    uint32_t dst_parent = current_dir_inode;
+    char *dst_name = dst_path;
+    last_slash = -1;
+    for (int k = 0; dst_path[k]; k++) {
+        if (dst_path[k] == '/') last_slash = k;
+    }
+    if (last_slash >= 0) {
+        dst_path[last_slash] = '\0';
+        uint8_t t;
+        if (last_slash == 0) {
+            dst_parent = 1;  // Root
+        } else {
+            dst_parent = resolve_path(dst_path, &t);
+        }
+        dst_name = dst_path + last_slash + 1;
+        if (dst_parent == 0) {
+            sys_puts("mv: invalid destination path\n", 0xC, 0x0);
+            heap_free(src_path);
+            heap_free(dst_path);
+            heap_free(file_buf);
+            return;
+        }
+    }
+    
+    // Save names before any operations (copy to heap buffer)
+    char *saved_src_name = (char *)heap_alloc(64);
+    char *saved_dst_name = (char *)heap_alloc(64);
+    if (!saved_src_name || !saved_dst_name) {
+        if (saved_src_name) heap_free(saved_src_name);
+        if (saved_dst_name) heap_free(saved_dst_name);
+        heap_free(src_path);
+        heap_free(dst_path);
+        heap_free(file_buf);
+        sys_puts("mv: out of memory\n", 0xC, 0x0);
+        return;
+    }
+    str_cpy(saved_src_name, src_name);
+    str_cpy(saved_dst_name, dst_name);
+    
+    // Check if destination exists
+    uint8_t dst_type;
+    if (find_in_dir(dst_parent, saved_dst_name, str_len(saved_dst_name), &dst_type) != 0) {
+        sys_puts("mv: '", 0xE, 0x0);
+        sys_puts(saved_dst_name, 0xE, 0x0);
+        sys_puts("' exists. Overwrite? (y/n) ", 0xE, 0x0);
+        if (!get_confirmation()) {
+            heap_free(src_path);
+            heap_free(dst_path);
+            heap_free(file_buf);
+            heap_free(saved_src_name);
+            heap_free(saved_dst_name);
+            return;
+        }
+        // Delete existing
+        struct EXT2DriverRequest del_req = {
+            .buf = (void *)0,
+            .name = saved_dst_name,
+            .name_len = (uint8_t)str_len(saved_dst_name),
+            .parent_inode = dst_parent,
+            .buffer_size = 0,
+            .is_directory = (dst_type == EXT2_FT_DIR)
+        };
+        sys_delete(&del_req);
+    }
+    
+    // Handle directories vs files
+    if (src_type == EXT2_FT_DIR) {
+        // For directories, use recursive copy then delete
+        copy_directory_recursive(src_inode, dst_parent, saved_dst_name);
+        
+        // Verify and delete source
+        if (find_in_dir(dst_parent, saved_dst_name, str_len(saved_dst_name), &dst_type) != 0) {
+            rm_recursive(src_inode, src_parent, saved_src_name);
+        }
+    } else {
+        // For files: read, write, delete
+        struct EXT2DriverRequest read_req = {
+            .buf = file_buf,
+            .name = saved_src_name,
+            .name_len = (uint8_t)str_len(saved_src_name),
+            .parent_inode = src_parent,
+            .buffer_size = 4096,
+            .is_directory = false
+        };
+        
+        if (sys_read(&read_req) != 0) {
+            sys_puts("mv: cannot read source file\n", 0xC, 0x0);
+            heap_free(src_path);
+            heap_free(dst_path);
+            heap_free(file_buf);
+            heap_free(saved_src_name);
+            heap_free(saved_dst_name);
+            return;
+        }
+        
+        // Find actual file size
+        uint32_t file_size = 0;
+        for (uint32_t k = 0; k < 4096; k++) {
+            if (file_buf[k] == '\0') break;
+            file_size = k + 1;
+        }
+        
+        // Write to destination
+        struct EXT2DriverRequest write_req = {
+            .buf = file_buf,
+            .name = saved_dst_name,
+            .name_len = (uint8_t)str_len(saved_dst_name),
+            .parent_inode = dst_parent,
+            .buffer_size = file_size,
+            .is_directory = false
+        };
+        
+        if (sys_write(&write_req) != 0) {
+            sys_puts("mv: cannot write destination\n", 0xC, 0x0);
+            heap_free(src_path);
+            heap_free(dst_path);
+            heap_free(file_buf);
+            heap_free(saved_src_name);
+            heap_free(saved_dst_name);
+            return;
+        }
+        
+        // Verify destination was created before deleting source
+        if (find_in_dir(dst_parent, saved_dst_name, str_len(saved_dst_name), &dst_type) != 0) {
+            // Delete source
+            struct EXT2DriverRequest del_req = {
+                .buf = (void *)0,
+                .name = saved_src_name,
+                .name_len = (uint8_t)str_len(saved_src_name),
+                .parent_inode = src_parent,
+                .buffer_size = 0,
+                .is_directory = false
+            };
+            sys_delete(&del_req);
+        } else {
+            sys_puts("mv: write succeeded but file not found\n", 0xC, 0x0);
+        }
+    }
+    
+    // Clean up
+    heap_free(src_path);
+    heap_free(dst_path);
+    heap_free(file_buf);
+    heap_free(saved_src_name);
+    heap_free(saved_dst_name);
 }
 
 // find - recursive search for files using heap allocation
@@ -884,18 +1431,36 @@ struct FindWorkItem {
 static void cmd_find(char *args) {
     char *search_dir = (char *)".";
     char *search_name = (char *)0;
+    char type_filter = 0;  // 0 = all, 'd' = directories, 'f' = files
     
     if (args && args[0]) {
         search_dir = args;
-        // Look for -name flag
+        // Look for flags
         for (int i = 0; args[i]; i++) {
-            if (args[i] == ' ' && args[i+1] == '-' && args[i+2] == 'n') {
-                args[i] = '\0';
-                int j = i + 1;
-                while (args[j] && args[j] != ' ') j++;
-                while (args[j] == ' ') j++;
-                search_name = args + j;
-                break;
+            if (args[i] == ' ' && args[i+1] == '-') {
+                if (args[i+2] == 'n' && args[i+3] == 'a') {
+                    // -name flag
+                    args[i] = '\0';
+                    int j = i + 1;
+                    while (args[j] && args[j] != ' ') j++;
+                    while (args[j] == ' ') j++;
+                    search_name = args + j;
+                    // Check if there's another flag after
+                    for (int k = 0; search_name[k]; k++) {
+                        if (search_name[k] == ' ' && search_name[k+1] == '-') {
+                            search_name[k] = '\0';
+                            break;
+                        }
+                    }
+                } else if (args[i+2] == 't' && args[i+3] == 'y') {
+                    // -type flag
+                    args[i] = '\0';
+                    int j = i + 1;
+                    while (args[j] && args[j] != ' ') j++;
+                    while (args[j] == ' ') j++;
+                    if (args[j] == 'd') type_filter = 'd';
+                    else if (args[j] == 'f') type_filter = 'f';
+                }
             }
         }
     }
@@ -910,9 +1475,11 @@ static void cmd_find(char *args) {
         return;
     }
     
-    // Print starting directory
-    sys_puts(search_dir, 0xB, 0x0);
-    sys_puts("/\n", 0xB, 0x0);
+    // Print starting directory (only if matching type filter)
+    if (type_filter == 0 || type_filter == 'd') {
+        sys_puts(search_dir, 0xB, 0x0);
+        sys_puts("/\n", 0xB, 0x0);
+    }
     
     // Create work queue using heap
     struct FindWorkItem *queue = (struct FindWorkItem *)heap_alloc(sizeof(struct FindWorkItem));
@@ -952,58 +1519,63 @@ static void cmd_find(char *args) {
             uint32_t offset = 0;
             while (offset < 4096) {
                 struct DirEntry *e = (struct DirEntry *)(dir_buf + offset);
-                if (e->inode == 0 || e->rec_len == 0) break;
+                if (e->rec_len == 0) break;
                 
-                char *name = get_entry_name(e);
-                char name_buf[64];
-                int nlen = (e->name_len < 63) ? e->name_len : 63;
-                for (int i = 0; i < nlen; i++) name_buf[i] = name[i];
-                name_buf[nlen] = '\0';
-                
-                // Skip . and ..
-                if (str_cmp(name_buf, ".") == 0 || str_cmp(name_buf, "..") == 0) {
-                    offset += e->rec_len;
-                    continue;
-                }
-                
-                // Build full path
-                char full_path[128];
-                int plen = str_len(current->path);
-                if (plen > 100) plen = 100;
-                for (int i = 0; i < plen; i++) full_path[i] = current->path[i];
-                int pos = plen;
-                if (pos > 0 && full_path[pos-1] != '/') full_path[pos++] = '/';
-                for (int i = 0; name_buf[i] && pos < 126; i++) full_path[pos++] = name_buf[i];
-                full_path[pos] = '\0';
-                
-                // Check pattern match
-                bool show = true;
-                if (search_name && search_name[0]) {
-                    show = false;
-                    int name_len = str_len(name_buf);
-                    int pattern_len = str_len(search_name);
-                    for (int i = 0; i <= name_len - pattern_len; i++) {
-                        if (str_ncmp(name_buf + i, search_name, pattern_len) == 0) {
-                            show = true;
-                            break;
+                // Skip deleted entries
+                if (e->inode != 0) {
+                    char *name = get_entry_name(e);
+                    char name_buf[64];
+                    int nlen = (e->name_len < 63) ? e->name_len : 63;
+                    for (int i = 0; i < nlen; i++) name_buf[i] = name[i];
+                    name_buf[nlen] = '\0';
+                    
+                    // Skip . and ..
+                    if (str_cmp(name_buf, ".") != 0 && str_cmp(name_buf, "..") != 0) {
+                        // Build full path
+                        char full_path[128];
+                        int plen = str_len(current->path);
+                        if (plen > 100) plen = 100;
+                        for (int i = 0; i < plen; i++) full_path[i] = current->path[i];
+                        int pos = plen;
+                        if (pos > 0 && full_path[pos-1] != '/') full_path[pos++] = '/';
+                        for (int i = 0; name_buf[i] && pos < 126; i++) full_path[pos++] = name_buf[i];
+                        full_path[pos] = '\0';
+                        
+                        // Check type filter
+                        bool type_match = true;
+                        if (type_filter == 'd' && e->file_type != EXT2_FT_DIR) type_match = false;
+                        if (type_filter == 'f' && e->file_type == EXT2_FT_DIR) type_match = false;
+                        
+                        // Check pattern match
+                        bool name_match = true;
+                        if (search_name && search_name[0]) {
+                            name_match = false;
+                            int name_len = str_len(name_buf);
+                            int pattern_len = str_len(search_name);
+                            for (int i = 0; i <= name_len - pattern_len; i++) {
+                                if (str_ncmp(name_buf + i, search_name, pattern_len) == 0) {
+                                    name_match = true;
+                                    break;
+                                }
+                            }
                         }
-                    }
-                }
-                
-                if (show) {
-                    sys_puts(full_path, 0xF, 0x0);
-                    if (e->file_type == EXT2_FT_DIR) sys_puts("/", 0xB, 0x0);
-                    sys_puts("\n", 0xF, 0x0);
-                }
-                
-                // Add subdirectories to queue
-                if (e->file_type == EXT2_FT_DIR) {
-                    struct FindWorkItem *new_item = (struct FindWorkItem *)heap_alloc(sizeof(struct FindWorkItem));
-                    if (new_item) {
-                        new_item->inode = e->inode;
-                        str_cpy(new_item->path, full_path);
-                        new_item->next = queue;
-                        queue = new_item;
+                        
+                        if (type_match && name_match) {
+                            sys_puts(full_path, 0xF, 0x0);
+                            if (e->file_type == EXT2_FT_DIR) sys_puts("/", 0xB, 0x0);
+                            sys_puts("\n", 0xF, 0x0);
+                        }
+                        
+                        // Add subdirectories to queue (always, regardless of filter)
+                        if (e->file_type == EXT2_FT_DIR) {
+                            struct FindWorkItem *new_item = (struct FindWorkItem *)heap_alloc(sizeof(struct FindWorkItem));
+                            if (new_item) {
+                                new_item->inode = e->inode;
+                                str_cpy(new_item->path, full_path);
+                                new_item->next = queue;
+                                queue = new_item;
+                            }
+                        }
                     }
                 }
                 
@@ -1269,60 +1841,60 @@ static void cmd_whereis(char *args) {
             uint32_t offset = 0;
             while (offset < 4096) {
                 struct DirEntry *e = (struct DirEntry *)(dir_buf + offset);
-                if (e->inode == 0 || e->rec_len == 0) break;
+                if (e->rec_len == 0) break;
                 
-                char *name = get_entry_name(e);
-                char name_buf[64];
-                int nlen = (e->name_len < 63) ? e->name_len : 63;
-                for (int i = 0; i < nlen; i++) name_buf[i] = name[i];
-                name_buf[nlen] = '\0';
-                
-                // Skip . and ..
-                if (str_cmp(name_buf, ".") == 0 || str_cmp(name_buf, "..") == 0) {
-                    offset += e->rec_len;
-                    continue;
-                }
-                
-                // Build path
-                char full_path[64];
-                int plen = str_len(current->path);
-                if (plen > 40) plen = 40;
-                for (int i = 0; i < plen; i++) full_path[i] = current->path[i];
-                int pos = plen;
-                full_path[pos++] = '/';
-                for (int i = 0; name_buf[i] && pos < 62; i++) full_path[pos++] = name_buf[i];
-                full_path[pos] = '\0';
-                
-                // Check for match (exact or substring)
-                bool match = false;
-                if (str_cmp(name_buf, args) == 0) {
-                    match = true;
-                } else {
-                    int name_len = str_len(name_buf);
-                    for (int i = 0; i <= name_len - target_len; i++) {
-                        if (str_ncmp(name_buf + i, args, target_len) == 0) {
+                // Skip deleted entries
+                if (e->inode != 0) {
+                    char *name = get_entry_name(e);
+                    char name_buf[64];
+                    int nlen = (e->name_len < 63) ? e->name_len : 63;
+                    for (int i = 0; i < nlen; i++) name_buf[i] = name[i];
+                    name_buf[nlen] = '\0';
+                    
+                    // Skip . and ..
+                    if (str_cmp(name_buf, ".") != 0 && str_cmp(name_buf, "..") != 0) {
+                        // Build path
+                        char full_path[64];
+                        int plen = str_len(current->path);
+                        if (plen > 40) plen = 40;
+                        for (int i = 0; i < plen; i++) full_path[i] = current->path[i];
+                        int pos = plen;
+                        full_path[pos++] = '/';
+                        for (int i = 0; name_buf[i] && pos < 62; i++) full_path[pos++] = name_buf[i];
+                        full_path[pos] = '\0';
+                        
+                        // Check for match (exact or substring)
+                        bool match = false;
+                        if (str_cmp(name_buf, args) == 0) {
                             match = true;
-                            break;
+                        } else {
+                            int name_len = str_len(name_buf);
+                            for (int i = 0; i <= name_len - target_len; i++) {
+                                if (str_ncmp(name_buf + i, args, target_len) == 0) {
+                                    match = true;
+                                    break;
+                                }
+                            }
                         }
-                    }
-                }
-                
-                if (match) {
-                    sys_puts("  ", 0xF, 0x0);
-                    sys_puts(full_path, 0xF, 0x0);
-                    if (e->file_type == EXT2_FT_DIR) sys_puts("/", 0xB, 0x0);
-                    sys_puts("\n", 0xF, 0x0);
-                    found++;
-                }
-                
-                // Add subdirectories to queue
-                if (e->file_type == EXT2_FT_DIR) {
-                    struct WhereisWorkItem *new_item = (struct WhereisWorkItem *)heap_alloc(sizeof(struct WhereisWorkItem));
-                    if (new_item) {
-                        new_item->inode = e->inode;
-                        str_cpy(new_item->path, full_path);
-                        new_item->next = queue;
-                        queue = new_item;
+                        
+                        if (match) {
+                            sys_puts("  ", 0xF, 0x0);
+                            sys_puts(full_path, 0xF, 0x0);
+                            if (e->file_type == EXT2_FT_DIR) sys_puts("/", 0xB, 0x0);
+                            sys_puts("\n", 0xF, 0x0);
+                            found++;
+                        }
+                        
+                        // Add subdirectories to queue
+                        if (e->file_type == EXT2_FT_DIR) {
+                            struct WhereisWorkItem *new_item = (struct WhereisWorkItem *)heap_alloc(sizeof(struct WhereisWorkItem));
+                            if (new_item) {
+                                new_item->inode = e->inode;
+                                str_cpy(new_item->path, full_path);
+                                new_item->next = queue;
+                                queue = new_item;
+                            }
+                        }
                     }
                 }
                 
@@ -1689,12 +2261,16 @@ static void cmd_man(char *args) {
         sys_puts("NAME\n", 0xB, 0x0);
         sys_puts("       mkdir - make directories\n\n", 0xF, 0x0);
         sys_puts("SYNOPSIS\n", 0xB, 0x0);
-        sys_puts("       mkdir DIRECTORY\n\n", 0xF, 0x0);
+        sys_puts("       mkdir [-p] DIRECTORY\n\n", 0xF, 0x0);
         sys_puts("DESCRIPTION\n", 0xB, 0x0);
-        sys_puts("       Create the DIRECTORY if it does not already exist.\n\n", 0xF, 0x0);
+        sys_puts("       Create the DIRECTORY if it does not already exist.\n", 0xF, 0x0);
+        sys_puts("       Supports creating nested directories with paths.\n\n", 0xF, 0x0);
+        sys_puts("OPTIONS\n", 0xB, 0x0);
+        sys_puts("       -p     Create parent directories as needed\n\n", 0xF, 0x0);
         sys_puts("EXAMPLES\n", 0xB, 0x0);
-        sys_puts("       mkdir test   # Create directory named 'test'\n", 0x7, 0x0);
-        sys_puts("       mkdir foo    # Create directory named 'foo'\n\n", 0x7, 0x0);
+        sys_puts("       mkdir test       # Create 'test' in current dir\n", 0x7, 0x0);
+        sys_puts("       mkdir a/b/c      # Create nested directories\n", 0x7, 0x0);
+        sys_puts("       mkdir /foo/bar   # Create with absolute path\n\n", 0x7, 0x0);
     }
     else if (str_cmp(args, "cat") == 0) {
         sys_puts("CAT(1)", 0xE, 0x0);
@@ -1717,15 +2293,17 @@ static void cmd_man(char *args) {
         sys_puts("NAME\n", 0xB, 0x0);
         sys_puts("       cp - copy files and directories\n\n", 0xF, 0x0);
         sys_puts("SYNOPSIS\n", 0xB, 0x0);
-        sys_puts("       cp [-r] SOURCE DEST\n\n", 0xF, 0x0);
+        sys_puts("       cp [-r] [-i] [-f] SOURCE DEST\n\n", 0xF, 0x0);
         sys_puts("DESCRIPTION\n", 0xB, 0x0);
         sys_puts("       Copy SOURCE file or directory to DEST.\n", 0xF, 0x0);
-        sys_puts("       Both SOURCE and DEST can be absolute or relative paths.\n\n", 0xF, 0x0);
+        sys_puts("       Prompts for confirmation if DEST already exists.\n\n", 0xF, 0x0);
         sys_puts("OPTIONS\n", 0xB, 0x0);
-        sys_puts("       -r     Copy directories recursively\n\n", 0xF, 0x0);
+        sys_puts("       -r     Copy directories recursively\n", 0xF, 0x0);
+        sys_puts("       -i     Interactive: prompt before overwrite (default)\n", 0xF, 0x0);
+        sys_puts("       -f     Force: overwrite without prompting\n\n", 0xF, 0x0);
         sys_puts("EXAMPLES\n", 0xB, 0x0);
-        sys_puts("       cp file1 file2         # Copy file1 to file2\n", 0x7, 0x0);
-        sys_puts("       cp /src/a.txt b.txt    # Copy with absolute source\n", 0x7, 0x0);
+        sys_puts("       cp file1 file2         # Copy (prompts if exists)\n", 0x7, 0x0);
+        sys_puts("       cp -f file1 file2      # Force overwrite\n", 0x7, 0x0);
         sys_puts("       cp -r dir1 dir2        # Copy directory recursively\n\n", 0x7, 0x0);
     }
     else if (str_cmp(args, "mv") == 0) {
@@ -1733,15 +2311,17 @@ static void cmd_man(char *args) {
         sys_puts("                       Osaka Shell Manual                       ", 0x7, 0x0);
         sys_puts("MV(1)\n\n", 0xE, 0x0);
         sys_puts("NAME\n", 0xB, 0x0);
-        sys_puts("       mv - move or rename files\n\n", 0xF, 0x0);
+        sys_puts("       mv - move or rename files and directories\n\n", 0xF, 0x0);
         sys_puts("SYNOPSIS\n", 0xB, 0x0);
         sys_puts("       mv SOURCE DEST\n\n", 0xF, 0x0);
         sys_puts("DESCRIPTION\n", 0xB, 0x0);
         sys_puts("       Move SOURCE to DEST, or rename SOURCE to DEST.\n", 0xF, 0x0);
-        sys_puts("       Implemented as copy followed by delete.\n\n", 0xF, 0x0);
+        sys_puts("       Works with both files and directories.\n", 0xF, 0x0);
+        sys_puts("       Prompts for confirmation if DEST exists.\n\n", 0xF, 0x0);
         sys_puts("EXAMPLES\n", 0xB, 0x0);
         sys_puts("       mv old.txt new.txt    # Rename file\n", 0x7, 0x0);
-        sys_puts("       mv file /dir/file     # Move to different directory\n\n", 0x7, 0x0);
+        sys_puts("       mv file /dir/file     # Move to different directory\n", 0x7, 0x0);
+        sys_puts("       mv mydir newdir       # Rename directory\n\n", 0x7, 0x0);
     }
     else if (str_cmp(args, "rm") == 0) {
         sys_puts("RM(1)", 0xE, 0x0);
@@ -1750,29 +2330,36 @@ static void cmd_man(char *args) {
         sys_puts("NAME\n", 0xB, 0x0);
         sys_puts("       rm - remove files or directories\n\n", 0xF, 0x0);
         sys_puts("SYNOPSIS\n", 0xB, 0x0);
-        sys_puts("       rm [-r] FILE\n\n", 0xF, 0x0);
+        sys_puts("       rm [-r] [-f] FILE\n\n", 0xF, 0x0);
         sys_puts("DESCRIPTION\n", 0xB, 0x0);
-        sys_puts("       Remove (delete) FILE.\n\n", 0xF, 0x0);
+        sys_puts("       Remove (delete) FILE or DIRECTORY.\n", 0xF, 0x0);
+        sys_puts("       Prompts before removing non-empty directories.\n\n", 0xF, 0x0);
         sys_puts("OPTIONS\n", 0xB, 0x0);
-        sys_puts("       -r     Remove directories (must be empty)\n\n", 0xF, 0x0);
+        sys_puts("       -r     Remove directories and their contents recursively\n", 0xF, 0x0);
+        sys_puts("       -f     Force: don't prompt for confirmation\n\n", 0xF, 0x0);
         sys_puts("EXAMPLES\n", 0xB, 0x0);
         sys_puts("       rm file.txt     # Remove a file\n", 0x7, 0x0);
-        sys_puts("       rm -r mydir     # Remove an empty directory\n\n", 0x7, 0x0);
+        sys_puts("       rm -r mydir     # Remove directory (prompts if not empty)\n", 0x7, 0x0);
+        sys_puts("       rm -rf mydir    # Force remove without confirmation\n\n", 0x7, 0x0);
     }
     else if (str_cmp(args, "find") == 0) {
         sys_puts("FIND(1)", 0xE, 0x0);
         sys_puts("                     Osaka Shell Manual                     ", 0x7, 0x0);
         sys_puts("FIND(1)\n\n", 0xE, 0x0);
         sys_puts("NAME\n", 0xB, 0x0);
-        sys_puts("       find - search for files in a directory\n\n", 0xF, 0x0);
+        sys_puts("       find - search for files/directories recursively\n\n", 0xF, 0x0);
         sys_puts("SYNOPSIS\n", 0xB, 0x0);
-        sys_puts("       find DIRECTORY [-name PATTERN]\n\n", 0xF, 0x0);
+        sys_puts("       find DIR [-name PAT] [-type d|f]\n\n", 0xF, 0x0);
         sys_puts("DESCRIPTION\n", 0xB, 0x0);
-        sys_puts("       Search for files in DIRECTORY.\n", 0xF, 0x0);
-        sys_puts("       If -name is specified, only show files matching PATTERN.\n\n", 0xF, 0x0);
+        sys_puts("       Search recursively in DIR for files/directories.\n\n", 0xF, 0x0);
+        sys_puts("OPTIONS\n", 0xB, 0x0);
+        sys_puts("       -name PAT   Match names containing PAT\n", 0xF, 0x0);
+        sys_puts("       -type d     Find only directories\n", 0xF, 0x0);
+        sys_puts("       -type f     Find only files\n\n", 0xF, 0x0);
         sys_puts("EXAMPLES\n", 0xB, 0x0);
-        sys_puts("       find .              # List all files in current dir\n", 0x7, 0x0);
-        sys_puts("       find / -name txt    # Find files containing 'txt'\n\n", 0x7, 0x0);
+        sys_puts("       find .              # List all recursively\n", 0x7, 0x0);
+        sys_puts("       find / -type d      # Find all directories\n", 0x7, 0x0);
+        sys_puts("       find . -name txt    # Find names containing 'txt'\n\n", 0x7, 0x0);
     }
     else if (str_cmp(args, "grep") == 0) {
         sys_puts("GREP(1)", 0xE, 0x0);
@@ -1973,20 +2560,20 @@ static void cmd_help(void) {
     sys_puts("ls [dir]", 0xB, 0x0);
     sys_puts("       - List directory contents\n", 0x7, 0x0);
     sys_puts("  ", 0xF, 0x0);
-    sys_puts("mkdir <name>", 0xB, 0x0);
-    sys_puts("   - Create directory\n", 0x7, 0x0);
+    sys_puts("mkdir <path>", 0xB, 0x0);
+    sys_puts("   - Create directory (supports paths)\n", 0x7, 0x0);
     sys_puts("  ", 0xF, 0x0);
     sys_puts("cat <file>", 0xB, 0x0);
     sys_puts("     - Display file contents\n", 0x7, 0x0);
     sys_puts("  ", 0xF, 0x0);
-    sys_puts("cp [-r] <src> <dst>", 0xB, 0x0);
-    sys_puts(" - Copy file/directory\n", 0x7, 0x0);
+    sys_puts("cp [-rif] <src> <dst>", 0xB, 0x0);
+    sys_puts(" - Copy (prompts on overwrite)\n", 0x7, 0x0);
     sys_puts("  ", 0xF, 0x0);
     sys_puts("mv <src> <dst>", 0xB, 0x0);
     sys_puts(" - Move/rename file\n", 0x7, 0x0);
     sys_puts("  ", 0xF, 0x0);
-    sys_puts("rm [-r] <name>", 0xB, 0x0);
-    sys_puts(" - Remove file/directory\n", 0x7, 0x0);
+    sys_puts("rm [-rf] <name>", 0xB, 0x0);
+    sys_puts(" - Remove (recursive with -r)\n", 0x7, 0x0);
     sys_puts("  ", 0xF, 0x0);
     sys_puts("find <dir> -name <pattern>", 0xB, 0x0);
     sys_puts(" - Search files\n", 0x7, 0x0);
