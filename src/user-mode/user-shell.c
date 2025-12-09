@@ -691,8 +691,8 @@ static int copy_single_file_ex(uint32_t src_parent, const char *src_name,
     
     if (sys_read(&read_req) != 0) return -1;
     
-    // Find file size
-    uint32_t file_size = 0;
+    // Find file size (minimum 1 to avoid creating a directory)
+    uint32_t file_size = 1;  // At least 1 byte for empty files
     for (uint32_t i = 0; i < sizeof(file_buf); i++) {
         if (file_buf[i] == '\0') break;
         file_size = i + 1;
@@ -1368,8 +1368,8 @@ static void cmd_mv(char *args) {
             return;
         }
         
-        // Find actual file size
-        uint32_t file_size = 0;
+        // Find actual file size (minimum 1 to avoid creating a directory)
+        uint32_t file_size = 1;  // At least 1 byte for empty files
         for (uint32_t k = 0; k < 4096; k++) {
             if (file_buf[k] == '\0') break;
             file_size = k + 1;
