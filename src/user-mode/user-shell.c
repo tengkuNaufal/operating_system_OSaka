@@ -231,6 +231,9 @@ static uint32_t resolve_path(const char *path, uint8_t *out_type) {
     uint32_t inode = (path[0] == '/') ? 1 : current_dir_inode;
     int i = (path[0] == '/') ? 1 : 0;
     
+    // Default type is directory (for root or current dir)
+    if (out_type) *out_type = EXT2_FT_DIR;
+    
     while (path[i]) {
         // Skip slashes
         while (path[i] == '/') i++;
