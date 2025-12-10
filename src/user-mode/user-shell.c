@@ -880,6 +880,13 @@ static void cmd_cp(char *args) {
     uint32_t dst_parent = current_dir_inode;
     char *dst_name = dst;
     
+    // Remove trailing slash if present (e.g., "helo/" -> "helo")
+    int dst_len = str_len(dst);
+    if (dst_len > 1 && dst[dst_len - 1] == '/') {
+        dst[dst_len - 1] = '\0';
+        dst_len--;
+    }
+    
     last_slash = -1;
     for (int i = 0; dst[i]; i++) {
         if (dst[i] == '/') last_slash = i;
@@ -897,6 +904,15 @@ static void cmd_cp(char *args) {
             return;
         }
         dst_name = dst + last_slash + 1;
+    }
+    
+    // Check if destination is an existing directory - if so, copy INTO it
+    uint8_t dst_check_type;
+    uint32_t dst_check_inode = find_in_dir(dst_parent, dst_name, str_len(dst_name), &dst_check_type);
+    if (dst_check_inode != 0 && dst_check_type == EXT2_FT_DIR) {
+        // Destination is an existing directory - copy into it with source name
+        dst_parent = dst_check_inode;
+        dst_name = src_name;  // Use original source filename
     }
     
     if (src_type == EXT2_FT_DIR) {
@@ -1278,6 +1294,14 @@ static void cmd_mv(char *args) {
     // Find destination parent and name
     uint32_t dst_parent = current_dir_inode;
     char *dst_name = dst_path;
+    
+    // Remove trailing slash if present (e.g., "helo/" -> "helo")
+    int dst_len = str_len(dst_path);
+    if (dst_len > 1 && dst_path[dst_len - 1] == '/') {
+        dst_path[dst_len - 1] = '\0';
+        dst_len--;
+    }
+    
     last_slash = -1;
     for (int k = 0; dst_path[k]; k++) {
         if (dst_path[k] == '/') last_slash = k;
@@ -1315,7 +1339,16 @@ static void cmd_mv(char *args) {
     str_cpy(saved_src_name, src_name);
     str_cpy(saved_dst_name, dst_name);
     
-    // Check if destination exists
+    // Check if destination is an existing directory - if so, move INTO it
+    uint8_t dst_check_type;
+    uint32_t dst_check_inode = find_in_dir(dst_parent, saved_dst_name, str_len(saved_dst_name), &dst_check_type);
+    if (dst_check_inode != 0 && dst_check_type == EXT2_FT_DIR) {
+        // Destination is an existing directory - move into it with source name
+        dst_parent = dst_check_inode;
+        str_cpy(saved_dst_name, saved_src_name);  // Use original source filename
+    }
+    
+    // Check if destination exists (after possible redirection into directory)
     uint8_t dst_type;
     if (find_in_dir(dst_parent, saved_dst_name, str_len(saved_dst_name), &dst_type) != 0) {
         sys_puts("mv: '", 0xE, 0x0);
