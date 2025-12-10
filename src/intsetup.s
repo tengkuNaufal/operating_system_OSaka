@@ -3,39 +3,47 @@ global isr_stub_table
 
 ; Generic handler section for interrupt
 call_generic_handler:
-    ; Expected stack state at this label
-    ; [esp + 20] ss  (Only for inter-privilege)
-    ; [esp + 16] esp (Only for inter-privilege)
-    ; [esp + 16] eflags
-    ; [esp + 12] cs
-    ; [esp + 8 ] eip
-    ; [esp + 4 ] error code
-    ; [esp + 0 ] int_number
+    ; Stack state at this point (for inter-privilege interrupt from Ring 3):
+    ; [esp + 44] ss        (user stack segment - pushed by CPU for inter-privilege)
+    ; [esp + 40] esp       (user stack pointer - pushed by CPU for inter-privilege)
+    ; [esp + 36] eflags    (pushed by CPU)
+    ; [esp + 32] cs        (pushed by CPU)
+    ; [esp + 28] eip       (pushed by CPU)
+    ; [esp + 24] error_code (pushed by us or CPU)
+    ; [esp + 20] int_number (pushed by us)
+    ; [esp + 16] ds        (will push)
+    ; [esp + 12] es        (will push)
+    ; [esp + 8 ] fs        (will push)
+    ; [esp + 4 ] gs        (will push)
+    ; [esp + 0 ] pushad    (will push - 32 bytes: edi,esi,ebp,esp,ebx,edx,ecx,eax)
 
-    ; Segment registers, CPURegister.segment
+    ; Push segment registers (CPURegister.segment order: gs, fs, es, ds)
     push ds
     push es
     push fs
     push gs
 
-    ; Push general purpose & index register with this order:
-    ; eax, ecx, edx, ebx, ebp, esp, esi, edi
-    ; CPURegister.general & CPURegister.index
+    ; Push general purpose registers (pushad order: eax,ecx,edx,ebx,esp,ebp,esi,edi)
+    ; This matches CPURegister layout
     pushad
 
-    ; Set segment registers to kernel_code before handling interrupt
-    push eax
+    ; Set kernel data segment for interrupt handling
     mov ax, 0x10
     mov ds, ax
     mov es, ax
     mov fs, ax
     mov gs, ax
-    pop eax
 
-    ; Call the C function
+    ; Pass pointer to InterruptFrame as argument to C handler
+    ; ESP now points to the complete InterruptFrame structure
+    push esp
     call main_interrupt_handler
+    
+    ; Remove the argument (esp pointer) from stack
+    add esp, 4
 
-    ; Restore general-purpose & index register
+    ; Restore general-purpose registers
+    ; The C handler may have modified these values for context switch
     popad
 
     ; Restore segment registers
@@ -44,15 +52,12 @@ call_generic_handler:
     pop es
     pop ds
 
-    ; Restore the esp (interrupt number & error code)
+    ; Remove interrupt number and error code from stack
     add esp, 8
 
-    ; Return to the code that got interrupted
-    ; at this point, stack should be structured like this
-    ; [esp], [esp+4], [esp+8]
-    ;   eip,   cs,    eflags
-    ; Improper value will cause invalid return address & register
-    sti
+    ; Return from interrupt
+    ; Stack now has: eip, cs, eflags, [user_esp, user_ss for inter-privilege]
+    ; iret will pop these and restore execution
     iret
 
 

@@ -33,6 +33,32 @@
 #define SYSCALL_GET_TICK    15
 #define SYSCALL_PS          16
 #define SYSCALL_KILL        17
+#define SYSCALL_GET_RTC     18
+
+// CMOS/RTC ports
+#define CMOS_ADDRESS  0x70
+#define CMOS_DATA     0x71
+
+// RTC registers
+#define RTC_SECONDS   0x00
+#define RTC_MINUTES   0x02
+#define RTC_HOURS     0x04
+#define RTC_DAY       0x07
+#define RTC_MONTH     0x08
+#define RTC_YEAR      0x09
+#define RTC_STATUS_A  0x0A
+#define RTC_STATUS_B  0x0B
+
+// Read CMOS register
+static uint8_t cmos_read(uint8_t reg) {
+    out(CMOS_ADDRESS, reg);
+    return in(CMOS_DATA);
+}
+
+// Convert BCD to binary
+static uint8_t bcd_to_bin(uint8_t bcd) {
+    return ((bcd >> 4) * 10) + (bcd & 0x0F);
+}
 
 // Define _interrupt_tss_entry in interrupt.c. Hanya satu definisi entry TSS yang diperlukan untuk seluruh sistem.
 // Definisi TSS ini diperlukan untuk System Calls.
@@ -101,12 +127,12 @@ static void syscall_puts(const char *str, uint8_t fg, uint8_t bg) {
 // Syscall handler - called from main_interrupt_handler for INT 0x30
 static void syscall_handler(struct InterruptFrame *frame) {
     // Syscall number in EAX, arguments in EBX, ECX, EDX, ESI, EDI
-    uint32_t syscall_num = frame->cpu.general.eax;
-    uint32_t arg1 = frame->cpu.general.ebx;
-    uint32_t arg2 = frame->cpu.general.ecx;
-    uint32_t arg3 = frame->cpu.general.edx;
-    // uint32_t arg4 = frame->cpu.index.esi;
-    // uint32_t arg5 = frame->cpu.index.edi;
+    uint32_t syscall_num = frame->cpu.eax;
+    uint32_t arg1 = frame->cpu.ebx;
+    uint32_t arg2 = frame->cpu.ecx;
+    uint32_t arg3 = frame->cpu.edx;
+    // uint32_t arg4 = frame->cpu.esi;
+    // uint32_t arg5 = frame->cpu.edi;
 
     int32_t retval = 0;
 
@@ -272,6 +298,48 @@ static void syscall_handler(struct InterruptFrame *frame) {
             }
             break;
         }
+        case SYSCALL_GET_RTC: {
+            // Get RTC time: returns packed time (hours << 16 | minutes << 8 | seconds)
+            // Wait for RTC update to complete
+            while (cmos_read(RTC_STATUS_A) & 0x80);
+            
+            uint8_t seconds = cmos_read(RTC_SECONDS);
+            uint8_t minutes = cmos_read(RTC_MINUTES);
+            uint8_t hours = cmos_read(RTC_HOURS);
+            
+            // Check if BCD mode (bit 2 of status B = 0 means BCD)
+            uint8_t status_b = cmos_read(RTC_STATUS_B);
+            if (!(status_b & 0x04)) {
+                seconds = bcd_to_bin(seconds);
+                minutes = bcd_to_bin(minutes);
+                hours = bcd_to_bin(hours & 0x7F);  // Mask bit 7 for 12h format
+            }
+            
+            // Handle 12-hour format if needed
+            if (!(status_b & 0x02) && (hours & 0x80)) {
+                hours = ((hours & 0x7F) + 12) % 24;
+            }
+            
+            // Adjust for timezone (UTC+7 for WIB)
+            hours = (hours + 7) % 24;
+            
+            retval = ((uint32_t)hours << 16) | ((uint32_t)minutes << 8) | seconds;
+            break;
+        }
+        case 19: {
+            // SYSCALL_PUTCHAR_AT: Write character at position without cursor movement
+            // arg1 = (row << 24) | (col << 16) | (fg << 8) | bg
+            // arg2 = character
+            uint8_t row = (arg1 >> 24) & 0xFF;
+            uint8_t col = (arg1 >> 16) & 0xFF;
+            uint8_t fg = (arg1 >> 8) & 0xFF;
+            uint8_t bg = arg1 & 0xFF;
+            char c = (char)arg2;
+            
+            // Write directly to framebuffer without changing cursor
+            framebuffer_write(row, col, c, fg, bg);
+            break;
+        }
         default:
             // Unknown syscall
             retval = -1;
@@ -279,7 +347,7 @@ static void syscall_handler(struct InterruptFrame *frame) {
     }
 
     // Return value goes in EAX
-    frame->cpu.general.eax = (uint32_t)retval;
+    frame->cpu.eax = (uint32_t)retval;
 }
 
 void io_wait(void) {
@@ -440,6 +508,42 @@ static void display_exception(struct InterruptFrame *frame, const char *extra_in
         }
     }
     
+    // Segment registers for debugging
+    {
+        const char *label = "DS:";
+        col = 0;
+        for (int i = 0; label[i]; i++) framebuffer_write(12, col++, label[i], 0x7, 0x0);
+        for (int i = 0; i < 4; i++) {
+            uint8_t nibble = (frame->cpu.ds >> ((3 - i) * 4)) & 0xF;
+            framebuffer_write(12, col++, (nibble < 10) ? ('0' + nibble) : ('A' + nibble - 10), 0x7, 0x0);
+        }
+        col += 2;
+        label = "ES:";
+        for (int i = 0; label[i]; i++) framebuffer_write(12, col++, label[i], 0x7, 0x0);
+        for (int i = 0; i < 4; i++) {
+            uint8_t nibble = (frame->cpu.es >> ((3 - i) * 4)) & 0xF;
+            framebuffer_write(12, col++, (nibble < 10) ? ('0' + nibble) : ('A' + nibble - 10), 0x7, 0x0);
+        }
+        col += 2;
+        label = "SS:";
+        for (int i = 0; label[i]; i++) framebuffer_write(12, col++, label[i], 0x7, 0x0);
+        for (int i = 0; i < 4; i++) {
+            uint8_t nibble = (frame->int_stack.user_ss >> ((3 - i) * 4)) & 0xF;
+            framebuffer_write(12, col++, (nibble < 10) ? ('0' + nibble) : ('A' + nibble - 10), 0x7, 0x0);
+        }
+    }
+    
+    // User ESP for debugging
+    {
+        const char *label = "User ESP: ";
+        col = 0;
+        for (int i = 0; label[i]; i++) framebuffer_write(13, col++, label[i], 0x7, 0x0);
+        for (int i = 0; i < 8; i++) {
+            uint8_t nibble = (frame->int_stack.user_esp >> ((7 - i) * 4)) & 0xF;
+            framebuffer_write(13, col++, (nibble < 10) ? ('0' + nibble) : ('A' + nibble - 10), 0x7, 0x0);
+        }
+    }
+    
     // Footer
     {
         const char *footer = "System halted. Please restart.";
@@ -447,8 +551,8 @@ static void display_exception(struct InterruptFrame *frame, const char *extra_in
     }
 }
 
-void main_interrupt_handler(struct InterruptFrame frame) {
-    switch (frame.int_number) {
+void main_interrupt_handler(struct InterruptFrame *frame) {
+    switch (frame->int_number) {
         /* === CPU EXCEPTIONS (0–31) === */
         case 0:  // Divide by Zero
         case 1:  // Debug
@@ -464,14 +568,14 @@ void main_interrupt_handler(struct InterruptFrame frame) {
         case 11: // Segment Not Present
         case 12: // Stack-Segment Fault
         case 13: // General Protection Fault
-            display_exception(&frame, NULL, 0);
+            display_exception(frame, NULL, 0);
             while (1) { __asm__("hlt"); }
             break;
             
         case 14: { // Page Fault
             uint32_t faulting_address;
             __asm__ volatile("mov %%cr2, %0" : "=r"(faulting_address));
-            display_exception(&frame, "Faulting Address: ", faulting_address);
+            display_exception(frame, "Faulting Address: ", faulting_address);
             while (1) { __asm__("hlt"); }
             break;
         }
@@ -482,14 +586,14 @@ void main_interrupt_handler(struct InterruptFrame frame) {
         case 19: // SIMD Floating-Point Exception
         case 20: // Virtualization Exception
         case 30: // Security Exception
-            display_exception(&frame, NULL, 0);
+            display_exception(frame, NULL, 0);
             while (1) { __asm__("hlt"); }
             break;
 
         /* === IRQ: Timer === */
         case PIC1_OFFSET + IRQ_TIMER:
             // Call scheduler tick for preemptive multitasking
-            scheduler_tick(&frame);
+            scheduler_tick(frame);
             pic_ack(IRQ_TIMER);
             break;
 
@@ -516,12 +620,12 @@ void main_interrupt_handler(struct InterruptFrame frame) {
         case PIC2_OFFSET + IRQ_PRIMARY_ATA:
         case PIC2_OFFSET + IRQ_SECOND_ATA:
             // IRQ lain belum diimplementasi
-            pic_ack(frame.int_number - PIC1_OFFSET);
+            pic_ack(frame->int_number - PIC1_OFFSET);
             break;
 
         /* === System Call (INT 0x3F) === */
         case 0x3F:
-            syscall_handler(&frame);
+            syscall_handler(frame);
             break;
 
         /* === Default === */
@@ -543,8 +647,8 @@ void main_interrupt_handler(struct InterruptFrame frame) {
             framebuffer_write(2, 5, '0', 0xE, 0x0);
             framebuffer_write(2, 6, 'x', 0xE, 0x0);
             {
-                uint8_t hi = (frame.int_number >> 4) & 0xF;
-                uint8_t lo = frame.int_number & 0xF;
+                uint8_t hi = (frame->int_number >> 4) & 0xF;
+                uint8_t lo = frame->int_number & 0xF;
                 framebuffer_write(2, 7, (hi < 10) ? ('0' + hi) : ('A' + hi - 10), 0xE, 0x0);
                 framebuffer_write(2, 8, (lo < 10) ? ('0' + lo) : ('A' + lo - 10), 0xE, 0x0);
             }
@@ -556,7 +660,7 @@ void main_interrupt_handler(struct InterruptFrame frame) {
             framebuffer_write(3, 5, '0', 0xE, 0x0);
             framebuffer_write(3, 6, 'x', 0xE, 0x0);
             for (int i = 0; i < 8; i++) {
-                uint8_t nibble = (frame.int_stack.eip >> ((7 - i) * 4)) & 0xF;
+                uint8_t nibble = (frame->int_stack.eip >> ((7 - i) * 4)) & 0xF;
                 char hex_char = (nibble < 10) ? ('0' + nibble) : ('A' + nibble - 10);
                 framebuffer_write(3, 7 + i, hex_char, 0xE, 0x0);
             }
@@ -567,12 +671,12 @@ void main_interrupt_handler(struct InterruptFrame frame) {
             framebuffer_write(4, 4, '0', 0xE, 0x0);
             framebuffer_write(4, 5, 'x', 0xE, 0x0);
             for (int i = 0; i < 4; i++) {
-                uint8_t nibble = (frame.int_stack.cs >> ((3 - i) * 4)) & 0xF;
+                uint8_t nibble = (frame->int_stack.cs >> ((3 - i) * 4)) & 0xF;
                 char hex_char = (nibble < 10) ? ('0' + nibble) : ('A' + nibble - 10);
                 framebuffer_write(4, 6 + i, hex_char, 0xE, 0x0);
             }
             // Mode indicator
-            if ((frame.int_stack.cs & 0x3) == 3) {
+            if ((frame->int_stack.cs & 0x3) == 3) {
                 const char *mode = "Mode: USER";
                 for (int i = 0; mode[i]; i++) {
                     framebuffer_write(5, i, mode[i], 0xA, 0x0);

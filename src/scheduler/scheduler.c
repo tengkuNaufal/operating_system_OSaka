@@ -72,20 +72,20 @@ void scheduler_save_context(struct InterruptFrame *frame) {
     if (pcb == NULL) return;
     
     // Save segment registers
-    pcb->context.gs = frame->cpu.segment.gs;
-    pcb->context.fs = frame->cpu.segment.fs;
-    pcb->context.es = frame->cpu.segment.es;
-    pcb->context.ds = frame->cpu.segment.ds;
+    pcb->context.gs = frame->cpu.gs;
+    pcb->context.fs = frame->cpu.fs;
+    pcb->context.es = frame->cpu.es;
+    pcb->context.ds = frame->cpu.ds;
     
     // Save general purpose registers
-    pcb->context.edi = frame->cpu.index.edi;
-    pcb->context.esi = frame->cpu.index.esi;
-    pcb->context.ebp = frame->cpu.stack.ebp;
-    pcb->context.kernel_esp = frame->cpu.stack.esp;
-    pcb->context.ebx = frame->cpu.general.ebx;
-    pcb->context.edx = frame->cpu.general.edx;
-    pcb->context.ecx = frame->cpu.general.ecx;
-    pcb->context.eax = frame->cpu.general.eax;
+    pcb->context.edi = frame->cpu.edi;
+    pcb->context.esi = frame->cpu.esi;
+    pcb->context.ebp = frame->cpu.ebp;
+    pcb->context.kernel_esp = frame->cpu.esp;
+    pcb->context.ebx = frame->cpu.ebx;
+    pcb->context.edx = frame->cpu.edx;
+    pcb->context.ecx = frame->cpu.ecx;
+    pcb->context.eax = frame->cpu.eax;
     
     // Save interrupt stack
     pcb->context.eip = frame->int_stack.eip;
@@ -95,15 +95,9 @@ void scheduler_save_context(struct InterruptFrame *frame) {
     // For inter-privilege interrupts, save user stack
     // Check if we came from user mode (RPL in CS is 3)
     if ((frame->int_stack.cs & 0x3) == 3) {
-        // User mode - access extended interrupt stack
-        // The interrupt frame for inter-privilege has user ESP and SS after eflags
-        // We need to compute the offset manually to avoid packed member warning
-        uintptr_t base = (uintptr_t)frame;
-        uintptr_t int_stack_offset = offsetof(struct InterruptFrame, int_stack);
-        uintptr_t user_esp_offset = int_stack_offset + 4 * sizeof(uint32_t);  // After error_code, eip, cs, eflags
-        uintptr_t user_ss_offset = user_esp_offset + sizeof(uint32_t);
-        pcb->context.user_esp = *(uint32_t *)(base + user_esp_offset);
-        pcb->context.user_ss = *(uint32_t *)(base + user_ss_offset);
+        // User mode - save user ESP and SS directly from struct
+        pcb->context.user_esp = frame->int_stack.user_esp;
+        pcb->context.user_ss = frame->int_stack.user_ss;
     }
 }
 
@@ -111,35 +105,30 @@ void scheduler_load_context(struct InterruptFrame *frame, struct ProcessControlB
     if (pcb == NULL) return;
     
     // Load segment registers
-    frame->cpu.segment.gs = pcb->context.gs;
-    frame->cpu.segment.fs = pcb->context.fs;
-    frame->cpu.segment.es = pcb->context.es;
-    frame->cpu.segment.ds = pcb->context.ds;
+    frame->cpu.gs = pcb->context.gs;
+    frame->cpu.fs = pcb->context.fs;
+    frame->cpu.es = pcb->context.es;
+    frame->cpu.ds = pcb->context.ds;
     
     // Load general purpose registers
-    frame->cpu.index.edi = pcb->context.edi;
-    frame->cpu.index.esi = pcb->context.esi;
-    frame->cpu.stack.ebp = pcb->context.ebp;
-    frame->cpu.stack.esp = pcb->context.kernel_esp;
-    frame->cpu.general.ebx = pcb->context.ebx;
-    frame->cpu.general.edx = pcb->context.edx;
-    frame->cpu.general.ecx = pcb->context.ecx;
-    frame->cpu.general.eax = pcb->context.eax;
+    frame->cpu.edi = pcb->context.edi;
+    frame->cpu.esi = pcb->context.esi;
+    frame->cpu.ebp = pcb->context.ebp;
+    frame->cpu.esp = pcb->context.kernel_esp;
+    frame->cpu.ebx = pcb->context.ebx;
+    frame->cpu.edx = pcb->context.edx;
+    frame->cpu.ecx = pcb->context.ecx;
+    frame->cpu.eax = pcb->context.eax;
     
     // Load interrupt stack
     frame->int_stack.eip = pcb->context.eip;
     frame->int_stack.cs = pcb->context.cs;
     frame->int_stack.eflags = pcb->context.eflags;
     
-    // For returning to user mode
+    // For returning to user mode, set user ESP and SS directly in struct
     if ((pcb->context.cs & 0x3) == 3) {
-        // Set user ESP and SS in the extended interrupt stack
-        uintptr_t base = (uintptr_t)frame;
-        uintptr_t int_stack_offset = offsetof(struct InterruptFrame, int_stack);
-        uintptr_t user_esp_offset = int_stack_offset + 4 * sizeof(uint32_t);
-        uintptr_t user_ss_offset = user_esp_offset + sizeof(uint32_t);
-        *(uint32_t *)(base + user_esp_offset) = pcb->context.user_esp;
-        *(uint32_t *)(base + user_ss_offset) = pcb->context.user_ss;
+        frame->int_stack.user_esp = pcb->context.user_esp;
+        frame->int_stack.user_ss = pcb->context.user_ss;
     }
     
     // Update TSS for kernel stack (for next interrupt from this process)
