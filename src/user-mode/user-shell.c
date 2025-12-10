@@ -1957,10 +1957,16 @@ static void cmd_kill(char *args) {
     }
     
     int32_t result = sys_kill(pid);
+    
     if (result != 0) {
         sys_puts("kill: failed to kill process ", 0xC, 0x0);
         print_num(pid, 0xC, 0x0);
         sys_puts("\n", 0xC, 0x0);
+    } else {
+        sys_puts("Process killed.\n", 0xF, 0x0);
+        for (int i = 70; i < 80; i++) {
+            sys_putchar_at(24, i, ' ', 0xF, 0x0);
+        }
     }
 }
 
