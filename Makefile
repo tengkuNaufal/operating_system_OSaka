@@ -20,10 +20,10 @@ LFLAGS        = -T $(SOURCE_FOLDER)/linker.ld -melf_i386
 
 run: all
 	@qemu-system-i386 -s -drive file=$(OUTPUT_FOLDER)/$(DISK_NAME).bin,format=raw,if=ide,index=0,media=disk -cdrom $(OUTPUT_FOLDER)/$(ISO_NAME).iso
-all: build insert-shell
+all: build insert-shell insert-snake
 build: iso
 clean:
-	rm -rf *.o *.iso $(OUTPUT_FOLDER)/*.o $(OUTPUT_FOLDER)/kernel $(OUTPUT_FOLDER)/$(DISK_NAME).bin $(OUTPUT_FOLDER)/shell $(OUTPUT_FOLDER)/inserter
+	rm -rf *.o *.iso $(OUTPUT_FOLDER)/*.o $(OUTPUT_FOLDER)/kernel $(OUTPUT_FOLDER)/$(DISK_NAME).bin $(OUTPUT_FOLDER)/shell $(OUTPUT_FOLDER)/snake $(OUTPUT_FOLDER)/inserter
 
 
 kernel:
@@ -92,11 +92,29 @@ user-shell: crt0.o user-shell.o
 		crt0.o user-shell.o -o $(OUTPUT_FOLDER)/shell
 	@echo Linking object shell object files and generate flat binary...
 	@size --target=binary $(OUTPUT_FOLDER)/shell
-	@rm -f crt0.o user-shell.o
+	@rm -f user-shell.o
 
 # Insert shell to disk image
 insert-shell: disk inserter user-shell
 	@echo Inserting shell into root directory...
 	@cd $(OUTPUT_FOLDER); ./inserter shell 1 $(DISK_NAME).bin
+
+# Compile snake game
+snake.o:
+	@$(CC) $(CFLAGS) -fno-pie $(SOURCE_FOLDER)/user-mode/snake.c -o snake.o
+
+# Link snake
+snake: crt0.o snake.o
+	@$(LIN) -T $(SOURCE_FOLDER)/user-linker.ld -melf_i386 --oformat=binary \
+		crt0.o snake.o -o $(OUTPUT_FOLDER)/snake
+	@echo Linking snake object files and generate flat binary...
+	@size --target=binary $(OUTPUT_FOLDER)/snake
+	@rm -f snake.o
+
+# Insert snake to disk image
+insert-snake: disk inserter snake
+	@echo Inserting snake into root directory...
+	@cd $(OUTPUT_FOLDER); ./inserter snake 1 $(DISK_NAME).bin
+	@rm -f crt0.o
 
 
