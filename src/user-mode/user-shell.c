@@ -1701,8 +1701,8 @@ static void cmd_find(char *args) {
     
     // Print starting directory (only if matching type filter)
     if (type_filter == 0 || type_filter == 'd') {
-        sys_puts(search_dir, 0xB, 0x0);
-        sys_puts("/\n", 0xB, 0x0);
+        pipe_puts(search_dir, 0xB, 0x0);
+        pipe_puts("/\n", 0xB, 0x0);
     }
     
     // Create work queue using heap
@@ -1785,9 +1785,9 @@ static void cmd_find(char *args) {
                         }
                         
                         if (type_match && name_match) {
-                            sys_puts(full_path, 0xF, 0x0);
-                            if (e->file_type == EXT2_FT_DIR) sys_puts("/", 0xB, 0x0);
-                            sys_puts("\n", 0xF, 0x0);
+                            pipe_puts(full_path, 0xF, 0x0);
+                            if (e->file_type == EXT2_FT_DIR) pipe_puts("/", 0xB, 0x0);
+                            pipe_puts("\n", 0xF, 0x0);
                         }
                         
                         // Add subdirectories to queue (always, regardless of filter)
