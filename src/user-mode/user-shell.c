@@ -145,6 +145,16 @@ static void heap_free(void *ptr) {
 static uint32_t current_dir_inode = 1;  // Root directory
 static char current_path[256] = "/";
 
+// === Error helpers (reduce string duplication) ===
+static void err(const char *cmd, const char *msg) {
+    sys_puts(cmd, 0xC, 0x0); sys_puts(": ", 0xC, 0x0);
+    sys_puts(msg, 0xC, 0x0); sys_puts("\n", 0xC, 0x0);
+}
+static void err2(const char *cmd, const char *msg, const char *arg) {
+    sys_puts(cmd, 0xC, 0x0); sys_puts(": ", 0xC, 0x0);
+    sys_puts(msg, 0xC, 0x0); sys_puts(arg, 0xC, 0x0); sys_puts("\n", 0xC, 0x0);
+}
+
 // === Pipeline support ===
 #define PIPE_BUF_SIZE 2048
 static char pipe_input_buf[PIPE_BUF_SIZE];   // Input from previous command
@@ -650,16 +660,8 @@ static void cmd_mkdir(char *args) {
 
 // cat - display file contents (supports pipeline input/output)
 static void cmd_cat(char *args) {
-    // If no args but have pipe input, output pipe input
-    if ((!args || !args[0]) && pipe_input_len > 0) {
-        pipe_puts(pipe_input_buf, 0xF, 0x0);
-        return;
-    }
-    
-    if (!args || !args[0]) {
-        sys_puts("cat: missing file operand\n", 0xC, 0x0);
-        return;
-    }
+    if ((!args || !args[0]) && pipe_input_len > 0) { pipe_puts(pipe_input_buf, 0xF, 0x0); return; }
+    if (!args || !args[0]) { err("cat","missing operand"); return; }
     
     // Parse filename and parent directory
     uint32_t parent = current_dir_inode;
@@ -679,10 +681,7 @@ static void cmd_cat(char *args) {
         uint8_t type;
         parent = resolve_path(path_buf, &type);
         if (parent == 0 || type != EXT2_FT_DIR) {
-            sys_puts("cat: ", 0xC, 0x0);
-            sys_puts(args, 0xC, 0x0);
-            sys_puts(": No such file\n", 0xC, 0x0);
-            return;
+            err2("cat","not found: ",args); return;
         }
         filename = args + last_slash + 1;
     }
@@ -690,12 +689,7 @@ static void cmd_cat(char *args) {
     // Check if it's a directory
     uint8_t type;
     if (find_in_dir(parent, filename, str_len(filename), &type) != 0) {
-        if (type == EXT2_FT_DIR) {
-            sys_puts("cat: ", 0xC, 0x0);
-            sys_puts(args, 0xC, 0x0);
-            sys_puts(": Is a directory\n", 0xC, 0x0);
-            return;
-        }
+        if (type == EXT2_FT_DIR) { err2("cat","is directory: ",args); return; }
     }
     
     static char file_buf[4096];
@@ -711,12 +705,7 @@ static void cmd_cat(char *args) {
     };
     
     int8_t result = sys_read(&req);
-    if (result != 0) {
-        sys_puts("cat: ", 0xC, 0x0);
-        sys_puts(args, 0xC, 0x0);
-        sys_puts(": No such file\n", 0xC, 0x0);
-        return;
-    }
+    if (result != 0) { err2("cat","not found: ",args); return; }
     
     pipe_puts(file_buf, 0xF, 0x0);
     if (file_buf[str_len(file_buf) - 1] != '\n') {
@@ -733,7 +722,7 @@ static void cmd_head(char *args) {
     } else if (args && args[0] == '-' && args[1] >= '0') {
         args++; n = 0; while (*args >= '0' && *args <= '9') n = n * 10 + (*args++ - '0');
     }
-    if (pipe_input_len <= 0) { sys_puts("head: no input\n", 0xC, 0x0); return; }
+    if (pipe_input_len <= 0) { err("head","no input"); return; }
     int cnt = 0;
     for (int i = 0; pipe_input_buf[i] && cnt < n; i++) {
         pipe_putchar(pipe_input_buf[i], 0xF, 0x0);
@@ -750,7 +739,7 @@ static void cmd_tail(char *args) {
     } else if (args && args[0] == '-' && args[1] >= '0') {
         args++; n = 0; while (*args >= '0' && *args <= '9') n = n * 10 + (*args++ - '0');
     }
-    if (pipe_input_len <= 0) { sys_puts("tail: no input\n", 0xC, 0x0); return; }
+    if (pipe_input_len <= 0) { err("tail","no input"); return; }
     int total = 0;
     for (int i = 0; i < pipe_input_len; i++) if (pipe_input_buf[i] == '\n') total++;
     int skip = (total > n) ? (total - n) : 0;
@@ -773,7 +762,7 @@ static void cmd_wc(char *args) {
         while (*args == ' ') args++;
     }
     if (!cl && !cw && !cc) cl = cw = cc = true;
-    if (pipe_input_len <= 0) { sys_puts("wc: no input\n", 0xC, 0x0); return; }
+    if (pipe_input_len <= 0) { err("wc","no input"); return; }
     int lines = 0, words = 0; bool inw = false;
     for (int i = 0; i < pipe_input_len; i++) {
         if (pipe_input_buf[i] == '\n') lines++;
@@ -794,7 +783,7 @@ static void cmd_sort(char *args) {
         while (*args && *args != ' ') { if (*args == 'r') rev = true; args++; }
         while (*args == ' ') args++;
     }
-    if (pipe_input_len <= 0) { sys_puts("sort: no input\n", 0xC, 0x0); return; }
+    if (pipe_input_len <= 0) { err("sort","no input"); return; }
     static char *lines[128]; static int lens[128]; int cnt = 0;
     const char *ls = pipe_input_buf;
     for (int i = 0; i <= pipe_input_len && cnt < 128; i++) {
@@ -816,7 +805,7 @@ static void cmd_sort(char *args) {
 // uniq - filter adjacent duplicate lines (simplified, pipe-only)
 static void cmd_uniq(char *args) {
     (void)args;
-    if (pipe_input_len <= 0) { sys_puts("uniq: no input\n", 0xC, 0x0); return; }
+    if (pipe_input_len <= 0) { err("uniq","no input"); return; }
     static char prev[256]; int plen = 0; bool first = true;
     const char *ls = pipe_input_buf;
     for (int i = 0; i <= pipe_input_len; i++) {
@@ -2421,58 +2410,79 @@ static void cmd_echo(char *args) {
     }
 }
 
-// man - display manual pages (minimal version)
-static void cmd_man(char *args) {
-    if (!args || !args[0]) {
-        sys_puts("Usage: man <command>\n", 0x7, 0x0);
-        return;
-    }
-    struct { const char *cmd; const char *desc; } mans[] = {
-        {"cd", "cd [dir] - change directory"},
-        {"ls", "ls [dir] - list directory contents"},
-        {"mkdir", "mkdir [-p] <path> - create directory"},
-        {"cat", "cat <file> - display file contents"},
-        {"cp", "cp [-rif] <src> <dst> - copy files"},
-        {"mv", "mv <src> <dst> - move/rename files"},
-        {"rm", "rm [-rf] <name> - remove files"},
-        {"find", "find <dir> [-name pat] [-type d|f] - search"},
-        {"grep", "grep [-in] <pat> <file> - search in files"},
-        {"whereis", "whereis <name> - locate file"},
-        {"pwd", "pwd - print working directory"},
-        {"touch", "touch <file> - create empty file"},
-        {"echo", "echo [text] [>file] - print/write text"},
-        {"ps", "ps - list processes"},
-        {"kill", "kill <pid> - terminate process"},
-        {"exec", "exec <prog> - execute program"},
-        {"clock", "clock - show system uptime"},
-        {"clear", "clear - clear screen"},
-        {"help", "help - show available commands"},
-        {"man", "man <cmd> - show command help"},
-        {"head", "head [-n N] - show first N lines"},
-        {"tail", "tail [-n N] - show last N lines"},
-        {"wc", "wc [-lwc] - count lines/words/chars"},
-        {"sort", "sort [-r] - sort lines"},
-        {"uniq", "uniq - filter duplicates"},
-        {0, 0}
-    };
-    for (int i = 0; mans[i].cmd; i++) {
-        if (str_cmp(args, mans[i].cmd) == 0) {
-            sys_puts(mans[i].desc, 0xB, 0x0);
-            sys_puts("\n", 0x7, 0x0);
-            return;
+// === Manual using heap-based string builder ===
+// Codes: N=name S=synopsis D=desc O=opts E=examples (separated by |, lines by ;)
+
+static void man_out(const char *d) {
+    char *b = (char *)heap_alloc(256);
+    if (!b) return;
+    const char *p = d;
+    while (*p) {
+        char c = *p++;
+        if (*p == ':') p++;
+        sys_puts(c=='N'?"NAME\n":c=='S'?"SYNOPSIS\n":c=='D'?"DESC\n":c=='O'?"OPTS\n":"EX\n", 0xB, 0x0);
+        while (*p && *p != '|') {
+            sys_puts("  ", 0xF, 0x0);
+            int i = 0;
+            while (*p && *p != ';' && *p != '|' && i < 250) b[i++] = *p++;
+            b[i] = 0;
+            sys_puts(b, c=='E'?0x7:0xF, 0x0);
+            sys_puts("\n", 0xF, 0x0);
+            if (*p == ';') p++;
         }
+        if (*p == '|') p++;
     }
-    sys_puts("No manual for: ", 0xC, 0x0);
-    sys_puts(args, 0xC, 0x0);
-    sys_puts("\n", 0x7, 0x0);
+    heap_free(b);
 }
 
-// help - show available commands
+// Compact manual - index based to reduce string duplication
+static void cmd_man(char *a) {
+    if (!a || !*a) { sys_puts("Usage: man <cmd>\n", 0x7, 0x0); return; }
+    const char *d = 0;
+    // File commands
+    if (str_cmp(a,"cd")==0) d="N:cd - change dir|S:cd [DIR]|D:Change to DIR;No arg = root;.. = parent|E:cd /home";
+    else if (str_cmp(a,"ls")==0) d="N:ls - list files|S:ls [DIR]|D:List directory contents|E:ls;ls /;ls|grep x";
+    else if (str_cmp(a,"mkdir")==0) d="N:mkdir - make dir|S:mkdir [-p] DIR|O:-p create parents|E:mkdir -p a/b";
+    else if (str_cmp(a,"cat")==0) d="N:cat - show file|S:cat FILE|D:Display file contents|E:cat f.txt";
+    else if (str_cmp(a,"cp")==0) d="N:cp - copy|S:cp [-rif] SRC DST|O:-r recursive;-i prompt;-f force|E:cp a b";
+    else if (str_cmp(a,"mv")==0) d="N:mv - move|S:mv SRC DST|D:Move or rename files|E:mv old new";
+    else if (str_cmp(a,"rm")==0) d="N:rm - remove|S:rm [-rf] NAME|O:-r recursive;-f force|E:rm -rf dir";
+    else if (str_cmp(a,"touch")==0) d="N:touch - create|S:touch FILE|D:Create empty file|E:touch f.txt";
+    else if (str_cmp(a,"echo")==0) d="N:echo - print|S:echo [TXT] [>FILE]|D:Print or write to file|E:echo hi>f";
+    else if (str_cmp(a,"pwd")==0) d="N:pwd - print dir|S:pwd|D:Show current directory|E:pwd";
+    // Search
+    else if (str_cmp(a,"find")==0) d="N:find - search|S:find DIR [-name P][-type d|f]|O:-name pattern;-type d/f|E:find . -name txt";
+    else if (str_cmp(a,"grep")==0) d="N:grep - pattern|S:grep [-in] PAT [FILE]|O:-i ignore case;-n line#|E:grep -i err log";
+    else if (str_cmp(a,"whereis")==0) d="N:whereis - locate|S:whereis NAME|D:Find file location|E:whereis shell";
+    // Process
+    else if (str_cmp(a,"ps")==0) d="N:ps - processes|S:ps|D:List running processes|E:ps";
+    else if (str_cmp(a,"kill")==0) d="N:kill - terminate|S:kill PID|D:Kill process by PID|E:kill 3";
+    else if (str_cmp(a,"exec")==0) d="N:exec - run|S:exec PROG|D:Execute program|E:exec clock";
+    // Pipeline
+    else if (str_cmp(a,"head")==0) d="N:head - first lines|S:head [-n N]|D:Show first N lines|E:ls|head -n 5";
+    else if (str_cmp(a,"tail")==0) d="N:tail - last lines|S:tail [-n N]|D:Show last N lines|E:ls|tail -n 5";
+    else if (str_cmp(a,"wc")==0) d="N:wc - count|S:wc [-lwc]|O:-l lines;-w words;-c chars|E:ls|wc -l";
+    else if (str_cmp(a,"sort")==0) d="N:sort - order|S:sort [-r]|O:-r reverse|E:ls|sort -r";
+    else if (str_cmp(a,"uniq")==0) d="N:uniq - unique|S:uniq|D:Remove duplicate lines|E:ls|sort|uniq";
+    // Other
+    else if (str_cmp(a,"clear")==0) d="N:clear - cls|S:clear|D:Clear terminal screen|E:clear";
+    else if (str_cmp(a,"clock")==0) d="N:clock - time|S:clock|D:Show system uptime|E:clock";
+    else if (str_cmp(a,"help")==0) d="N:help - cmds|S:help|D:List all commands|E:help";
+    else if (str_cmp(a,"man")==0) d="N:man - manual|S:man CMD|D:Show command help|E:man ls";
+    
+    if (d) { sys_puts("\n", 0xF, 0x0); man_out(d); sys_puts("\n", 0xF, 0x0); }
+    else { sys_puts("No manual: ", 0xC, 0x0); sys_puts(a, 0xC, 0x0); sys_puts("\n", 0xC, 0x0); }
+}
+
+// help - list commands
 static void cmd_help(void) {
-    sys_puts("Commands: cd ls mkdir cat cp mv rm find grep whereis pwd\n", 0xB, 0x0);
-    sys_puts("          touch echo ps kill exec clock clear man help\n", 0xB, 0x0);
-    sys_puts("Pipeline: head tail wc sort uniq (use with |)\n", 0x7, 0x0);
-    sys_puts("Example: ls | grep txt | sort\n", 0x7, 0x0);
+    sys_puts("\n=== Osaka Shell ===\n", 0xE, 0x0);
+    sys_puts("Files:   cd ls pwd mkdir touch cat cp mv rm echo\n", 0xB, 0x0);
+    sys_puts("Search:  find grep whereis\n", 0xB, 0x0);
+    sys_puts("Process: ps kill exec\n", 0xB, 0x0);
+    sys_puts("Pipe:    head tail wc sort uniq (use |)\n", 0xB, 0x0);
+    sys_puts("Other:   clock clear help man\n", 0xB, 0x0);
+    sys_puts("Ex: ls|grep txt|sort  man <cmd>\n\n", 0x7, 0x0);
 }
 
 // === Command parser ===
