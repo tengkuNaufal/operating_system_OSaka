@@ -244,62 +244,93 @@ A classic Snake game implemented as a user-mode program.
 
 ```
 tugas-besar-os-OSaka/
-├── Makefile                   # Build configuration
-├── README.md                  # This file
-├── TEST_PLAN.md               # Comprehensive test cases
-├── bin/                       # Build output directory
-│   ├── kernel                 # Compiled kernel
-│   ├── os.iso                 # Bootable ISO image
-│   ├── storage.bin            # Disk image
-│   ├── shell                  # Shell program
-│   ├── clock                  # Clock program
-│   └── snake                  # Snake game
-├── other/                     # Bootloader files
-│   └── grub1
-├── src/                       # Source code
-│   ├── kernel.c               # Main kernel code
-│   ├── kernel-entrypoint.s    # Kernel entry point
-│   ├── intsetup.s             # Interrupt setup
-│   ├── crt0.s                 # C runtime startup
-│   ├── linker.ld              # Linker script
-│   ├── menu.lst               # GRUB menu
-│   ├── user-linker.ld         # User program linker
-│   ├── cpu/                   # CPU-related code
-│   │   ├── gdt.c/.h           # Global Descriptor Table
-│   │   ├── idt.c/.h           # Interrupt Descriptor Table
-│   │   ├── interrupt.c/.h     # Interrupt handlers
-│   │   └── portio.c/.h        # Port I/O utilities
-│   ├── driver/                # Device drivers
-│   │   ├── disk.c/.h          # ATA disk driver
-│   │   └── keyboard.c/.h      # PS/2 keyboard driver
-│   ├── filesystem/            # Filesystem implementation
-│   │   └── ext2.c/.h          # EXT2 filesystem
-│   ├── header/                # Header files
-│   │   ├── cpu/
-│   │   ├── driver/
-│   │   ├── filesystem/
-│   │   ├── memory/
-│   │   ├── process/
-│   │   ├── scheduler/
-│   │   ├── stdlib/
-│   │   ├── syscall/
-│   │   ├── text/
-│   │   └── user/
-│   ├── memory/                # Memory management
-│   │   └── paging.c/.h        # Virtual memory paging
-│   ├── process/               # Process management
-│   │   └── process.c/.h       # Process control blocks
-│   ├── scheduler/             # Process scheduling
-│   │   └── scheduler.c/.h     # Round-robin scheduler
-│   ├── stdlib/                # Standard library
-│   │   └── string.c/.h        # String utilities
-│   ├── text/                  # Text display
-│   │   └── framebuffer.c/.h   # VGA framebuffer
-│   └── user-mode/             # User programs
-│       ├── user-shell.c       # Shell implementation
-│       ├── clock.c            # Clock program
-│       ├── snake.c            # Snake game
-│       └── test.txt           # Test file
+├── Makefile                     # Build configuration
+├── README.md                    # Project documentation
+├── TEST_PLAN.md                 # Test plan and test cases
+├── mascot.jpg                   # Project mascot image
+
+├── bin/                         # Build output directory
+│   ├── kernel                   # Compiled kernel binary
+│   ├── os.iso                   # Bootable OS image
+│   ├── storage.bin              # Disk image used by the OS
+│   ├── shell                    # User-mode shell program
+│   ├── clock                    # User-mode clock program
+│   ├── snake                    # User-mode snake game
+│   ├── inserter                 # External file inserter tool
+│   └── test.txt                 # Test file produced/used by programs
+
+├── other/
+│   └── grub1                    # GRUB bootloader files
+
+└── src/
+    ├── crt0.s                   # C runtime startup
+    ├── kernel.c                 # Main kernel logic
+    ├── kernel-entrypoint.s      # Kernel entry point (assembly)
+    ├── intsetup.s               # Interrupt setup code
+    ├── linker.ld                # Kernel linker script
+    ├── menu.lst                 # GRUB menu configuration
+    ├── user-linker.ld           # Linker script for user-mode programs
+
+    ├── cpu/
+    │   ├── gdt.c                # Global Descriptor Table setup
+    │   ├── idt.c                # Interrupt Descriptor Table setup
+    │   ├── interrupt.c          # Interrupt handlers
+    │   └── portio.c             # Low-level I/O port routines
+
+    ├── driver/
+    │   ├── disk.c               # ATA disk driver
+    │   └── keyboard.c           # PS/2 keyboard driver
+
+    ├── filesystem/
+    │   └── ext2.c               # EXT2 filesystem implementation
+
+    ├── header/                  # Header files (original structure preserved)
+    │   ├── cpu/
+    │   │   ├── gdt.h
+    │   │   ├── idt.h
+    │   │   ├── interrupt.h
+    │   │   └── portio.h
+    │   ├── driver/
+    │   │   ├── disk.h
+    │   │   └── keyboard.h
+    │   ├── filesystem/
+    │   │   └── ext2.h
+    │   ├── kernel-entrypoint.h
+    │   ├── memory/
+    │   │   └── paging.h
+    │   ├── process/
+    │   │   └── process.h
+    │   ├── scheduler/
+    │   │   └── scheduler.h
+    │   ├── stdlib/
+    │   │   └── string.h
+    │   ├── text/
+    │   │   └── framebuffer.h
+    │   └── user/
+    │       └── syscall.h
+
+    ├── memory/
+    │   └── paging.c             # Paging / virtual memory system
+
+    ├── process/
+    │   └── process.c            # Process control blocks, process management
+
+    ├── scheduler/
+    │   └── scheduler.c          # Round-robin scheduler implementation
+
+    ├── stdlib/
+    │   └── string.c             # Simple string library implementation
+
+    ├── text/
+    │   └── framebuffer.c        # VGA text mode driver
+
+    └── user-mode/
+        ├── user-shell.c         # User-mode shell
+        ├── clock.c              # Clock program
+        ├── snake.c              # Snake game
+        ├── external-inserter.c  # File insertion utility
+        └── test.txt             # Test file for user programs
+
 ```
 
 ## Testing
