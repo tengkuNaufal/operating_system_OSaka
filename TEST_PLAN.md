@@ -487,6 +487,264 @@
 
 ---
 
+### **PIPELINE COMMANDS**
+
+---
+
+#### TC-46: Simple Pipeline - ls | grep
+| Item | Description |
+|------|-------------|
+| **Goal** | Verify basic pipeline between two commands |
+| **Commands** | `touch file1.txt` → `touch file2.log` → `ls \| grep txt` |
+| **Expected Output** | Only `file1.txt` shown (entries containing "txt") |
+| **Pass Criteria** | grep filters ls output correctly |
+
+---
+
+#### TC-47: Pipeline - cat | grep
+| Item | Description |
+|------|-------------|
+| **Goal** | Verify cat output piped to grep |
+| **Commands** | `echo "hello world" > test.txt` → `echo "hello osaka" >> test.txt` → `echo "goodbye" >> test.txt` → `cat test.txt \| grep hello` |
+| **Expected Output** | Two lines containing "hello" displayed |
+| **Pass Criteria** | grep filters cat output, shows matching lines |
+
+---
+
+#### TC-48: Pipeline - ls | head
+| Item | Description |
+|------|-------------|
+| **Goal** | Verify head limits output to first N lines |
+| **Commands** | Create multiple files → `ls \| head -n 3` |
+| **Expected Output** | Only first 3 entries from ls |
+| **Pass Criteria** | Output limited to specified number of lines |
+
+---
+
+#### TC-49: Pipeline - ls | tail  
+| Item | Description |
+|------|-------------|
+| **Goal** | Verify tail shows last N lines |
+| **Commands** | Create multiple files → `ls \| tail -n 2` |
+| **Expected Output** | Only last 2 entries from ls |
+| **Pass Criteria** | Output limited to last N lines |
+
+---
+
+#### TC-50: Pipeline - ls | wc -l
+| Item | Description |
+|------|-------------|
+| **Goal** | Verify wc counts lines |
+| **Commands** | `touch a.txt` → `touch b.txt` → `touch c.txt` → `ls \| wc -l` |
+| **Expected Output** | Number `3` (or count of files) |
+| **Pass Criteria** | Correct line count displayed |
+
+---
+
+#### TC-51: Pipeline - ls | wc (all counts)
+| Item | Description |
+|------|-------------|
+| **Goal** | Verify wc shows lines, words, and characters |
+| **Commands** | `ls \| wc` |
+| **Expected Output** | Three numbers: lines, words, characters (e.g., `3 3 24`) |
+| **Pass Criteria** | All three counts displayed |
+
+---
+
+#### TC-52: Pipeline - ls | sort
+| Item | Description |
+|------|-------------|
+| **Goal** | Verify sort orders lines alphabetically |
+| **Commands** | `touch zebra.txt` → `touch alpha.txt` → `touch beta.txt` → `ls \| sort` |
+| **Expected Output** | `alpha.txt`, `beta.txt`, `zebra.txt` (alphabetical order) |
+| **Pass Criteria** | Output sorted A-Z |
+
+---
+
+#### TC-53: Pipeline - ls | sort -r
+| Item | Description |
+|------|-------------|
+| **Goal** | Verify sort -r reverses order |
+| **Commands** | `ls \| sort -r` |
+| **Expected Output** | Files in reverse alphabetical order (Z-A) |
+| **Pass Criteria** | Output sorted in reverse |
+
+---
+
+#### TC-54: Pipeline - ls | sort | uniq
+| Item | Description |
+|------|-------------|
+| **Goal** | Verify uniq removes duplicates |
+| **Commands** | `ls \| sort \| uniq` |
+| **Expected Output** | Unique entries only |
+| **Pass Criteria** | No duplicate lines in output |
+
+---
+
+#### TC-55: Three-Stage Pipeline - ls | grep | sort
+| Item | Description |
+|------|-------------|
+| **Goal** | Verify chaining 3 commands |
+| **Commands** | `touch a.txt` → `touch b.txt` → `touch a.log` → `ls \| grep txt \| sort` |
+| **Expected Output** | `a.txt`, `b.txt` in sorted order |
+| **Pass Criteria** | All three pipeline stages work correctly |
+
+---
+
+#### TC-56: Three-Stage Pipeline - cat | grep | wc
+| Item | Description |
+|------|-------------|
+| **Goal** | Verify counting grep matches |
+| **Commands** | Create file with multiple lines → `cat file.txt \| grep pattern \| wc -l` |
+| **Expected Output** | Count of lines matching pattern |
+| **Pass Criteria** | Correct count of matching lines |
+
+---
+
+#### TC-57: Four-Stage Pipeline - find | grep | sort | head
+| Item | Description |
+|------|-------------|
+| **Goal** | Verify long pipeline chain |
+| **Commands** | `mkdir -p dir1/sub` → `touch dir1/a.txt` → `touch dir1/sub/b.txt` → `find dir1 \| grep txt \| sort \| head -n 1` |
+| **Expected Output** | First matching entry (sorted) |
+| **Pass Criteria** | All four stages execute correctly |
+
+---
+
+#### TC-58: Pipeline - find | wc -l
+| Item | Description |
+|------|-------------|
+| **Goal** | Verify counting find results |
+| **Commands** | `mkdir testcount` → `touch testcount/f1` → `touch testcount/f2` → `find testcount \| wc -l` |
+| **Expected Output** | Number of entries found (e.g., `3` for dir + 2 files) |
+| **Pass Criteria** | Correct count of find results |
+
+---
+
+#### TC-59: Pipeline with grep -i
+| Item | Description |
+|------|-------------|
+| **Goal** | Verify case-insensitive grep in pipeline |
+| **Commands** | `echo "HELLO" > mix.txt` → `echo "hello" >> mix.txt` → `echo "world" >> mix.txt` → `cat mix.txt \| grep -i hello` |
+| **Expected Output** | Both "HELLO" and "hello" lines |
+| **Pass Criteria** | Case insensitive matching works in pipeline |
+
+---
+
+#### TC-60: Pipeline - Empty Result
+| Item | Description |
+|------|-------------|
+| **Goal** | Verify pipeline handles no matches gracefully |
+| **Commands** | `ls \| grep nonexistent` |
+| **Expected Output** | No output (empty result) |
+| **Pass Criteria** | No error, just empty output |
+
+---
+
+#### TC-61: Pipeline - head with Default (10 lines)
+| Item | Description |
+|------|-------------|
+| **Goal** | Verify head default is 10 lines |
+| **Commands** | Create 15+ line file → `cat bigfile.txt \| head` |
+| **Expected Output** | First 10 lines only |
+| **Pass Criteria** | Default head limit applied |
+
+---
+
+#### TC-62: Pipeline - tail with Default (10 lines)
+| Item | Description |
+|------|-------------|
+| **Goal** | Verify tail default is 10 lines |
+| **Commands** | Create 15+ line file → `cat bigfile.txt \| tail` |
+| **Expected Output** | Last 10 lines only |
+| **Pass Criteria** | Default tail limit applied |
+
+---
+
+#### TC-63: Pipeline - wc -w (Word Count)
+| Item | Description |
+|------|-------------|
+| **Goal** | Verify wc -w counts words |
+| **Commands** | `echo "one two three" > words.txt` → `cat words.txt \| wc -w` |
+| **Expected Output** | `3` |
+| **Pass Criteria** | Correct word count |
+
+---
+
+#### TC-64: Pipeline - wc -c (Character Count)
+| Item | Description |
+|------|-------------|
+| **Goal** | Verify wc -c counts characters |
+| **Commands** | `echo "hello" > chars.txt` → `cat chars.txt \| wc -c` |
+| **Expected Output** | `6` (5 chars + newline) |
+| **Pass Criteria** | Correct character count |
+
+---
+
+#### TC-65: Complex Pipeline - find | grep | sort | uniq | wc
+| Item | Description |
+|------|-------------|
+| **Goal** | Verify 5-stage pipeline |
+| **Commands** | Setup files → `find . \| grep txt \| sort \| uniq \| wc -l` |
+| **Expected Output** | Count of unique .txt files |
+| **Pass Criteria** | All 5 stages execute and produce correct result |
+
+---
+
+### **PROCESS MANAGEMENT - ADVANCED**
+
+---
+
+#### TC-66: exec foreground - Snake Game
+| Item | Description |
+|------|-------------|
+| **Goal** | Verify foreground exec waits for process |
+| **Commands** | `exec snake` → Play game → Press Q to quit |
+| **Expected Output** | `[Process started: PID X (foreground)]` → Game runs → `[Process X terminated]` → Shell prompt returns |
+| **Pass Criteria** | Shell waits for snake to finish, then returns |
+
+---
+
+#### TC-67: exec background - Clock
+| Item | Description |
+|------|-------------|
+| **Goal** | Verify background exec returns immediately |
+| **Commands** | `exec clock &` |
+| **Expected Output** | `[Process started: PID X (background)]` → Shell prompt immediately available |
+| **Pass Criteria** | Shell doesn't wait, clock runs in background |
+
+---
+
+#### TC-68: Background Process with ps
+| Item | Description |
+|------|-------------|
+| **Goal** | Verify background process visible in ps |
+| **Commands** | `exec clock &` → `ps` |
+| **Expected Output** | ps shows both shell and clock processes |
+| **Pass Criteria** | Multiple processes listed |
+
+---
+
+#### TC-69: Kill Background Process
+| Item | Description |
+|------|-------------|
+| **Goal** | Verify can kill background process |
+| **Commands** | `exec clock &` → `ps` (note PID) → `kill <clock_pid>` → `ps` |
+| **Expected Output** | Clock process removed from ps listing |
+| **Pass Criteria** | Background process terminated |
+
+---
+
+#### TC-70: Multiple Background Processes
+| Item | Description |
+|------|-------------|
+| **Goal** | Verify multiple background processes |
+| **Commands** | `exec clock &` → `exec clock &` → `ps` |
+| **Expected Output** | ps shows shell + 2 clock processes |
+| **Pass Criteria** | Multiple background processes coexist |
+
+---
+
 ## Test Execution Checklist
 
 | TC# | Test Name | Result | Notes |
@@ -536,6 +794,31 @@
 | 43 | clear screen | ☐ | |
 | 44 | help list | ☐ | |
 | 45 | man page | ☐ | |
+| 46 | ls \| grep | ☐ | |
+| 47 | cat \| grep | ☐ | |
+| 48 | ls \| head | ☐ | |
+| 49 | ls \| tail | ☐ | |
+| 50 | ls \| wc -l | ☐ | |
+| 51 | ls \| wc (all) | ☐ | |
+| 52 | ls \| sort | ☐ | |
+| 53 | ls \| sort -r | ☐ | |
+| 54 | ls \| sort \| uniq | ☐ | |
+| 55 | ls \| grep \| sort | ☐ | |
+| 56 | cat \| grep \| wc | ☐ | |
+| 57 | find \| grep \| sort \| head | ☐ | |
+| 58 | find \| wc -l | ☐ | |
+| 59 | grep -i pipeline | ☐ | |
+| 60 | empty pipeline result | ☐ | |
+| 61 | head default | ☐ | |
+| 62 | tail default | ☐ | |
+| 63 | wc -w | ☐ | |
+| 64 | wc -c | ☐ | |
+| 65 | 5-stage pipeline | ☐ | |
+| 66 | exec foreground | ☐ | |
+| 67 | exec background | ☐ | |
+| 68 | bg process ps | ☐ | |
+| 69 | kill bg process | ☐ | |
+| 70 | multiple bg procs | ☐ | |
 
 ---
 
@@ -574,12 +857,39 @@ find search
 find search -type d
 whereis shell
 
-# Process management
+# Pipeline operations - Basic
+touch a.txt
+touch b.txt
+touch c.log
+ls | grep txt
+ls | wc -l
+ls | sort
+ls | sort -r
+
+# Pipeline operations - Multi-stage
+ls | grep txt | sort
+ls | grep txt | wc -l
+
+# Pipeline operations - head/tail
+echo "line1" > big.txt
+echo "line2" >> big.txt
+echo "line3" >> big.txt
+echo "line4" >> big.txt
+echo "line5" >> big.txt
+cat big.txt | head -n 3
+cat big.txt | tail -n 2
+cat big.txt | wc
+
+# Process management - Foreground
 ps
-clock
 exec snake
 # (Press Q to exit snake)
 ps
+
+# Process management - Background
+exec clock &
+ps
+# (Should show both shell and clock running)
 
 # Edge/negative cases
 cd nonexistent
@@ -588,11 +898,13 @@ mkdir testdir
 rm ghostfile
 invalidcmd
 grep
+ls | grep nonexistent
 
 # Cleanup
 cd /
 rm -rf testdir
 rm -rf search
+rm -f a.txt b.txt c.log big.txt
 ls
 
 # Utilities
@@ -605,16 +917,21 @@ clear
 
 ## Summary
 
-- **Total Test Cases**: 45
+- **Total Test Cases**: 70
 - **Filesystem Tests**: 23
 - **Process Management Tests**: 4  
 - **Edge Cases**: 5
 - **Negative Cases**: 7
 - **Path Handling Tests**: 3
 - **Utility Tests**: 3
+- **Pipeline Command Tests**: 20
+- **Advanced Process Management Tests**: 5
 
 **Priority Areas Covered**:
 1. ✅ Filesystem behavior (create, read, write, delete)
 2. ✅ Path handling (relative, absolute, parent navigation)
-3. ✅ Process management (ps, kill, exec)
+3. ✅ Process management (ps, kill, exec foreground/background)
 4. ✅ Error handling for invalid inputs
+5. ✅ Pipeline commands (head, tail, wc, sort, uniq, grep)
+6. ✅ Multi-stage pipelines (2-5 commands chained)
+7. ✅ Background process management
