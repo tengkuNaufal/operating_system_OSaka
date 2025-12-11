@@ -7,6 +7,7 @@
 #include "header/cpu/interrupt.h"
 #include "header/cpu/gdt.h"
 #include "header/stdlib/string.h"
+#include "header/memory/paging.h"
 
 // Scheduler state
 bool scheduler_enabled = false;
@@ -178,10 +179,9 @@ void scheduler_context_switch(struct InterruptFrame *frame, uint32_t next_pid) {
     next->time_quantum = DEFAULT_TIME_QUANTUM;  // Reset quantum
     current_process_pid = next_pid;
     
-    // Update page directory (if different)
+    // Switch to the next process's page directory
     if (next->page_directory != NULL) {
-        // In a full implementation, we'd load the new page directory into CR3
-        // For now, all processes share the kernel page directory
+        paging_switch_directory(next->page_directory);
     }
 }
 
@@ -201,7 +201,11 @@ void scheduler_tick(struct InterruptFrame *frame) {
         uint32_t old_pid = current->pid;
         process_destroy(old_pid);
         current_process_pid = 0;
-        
+
+        // Switch back to kernel page directory temporarily
+        extern struct PageDirectory _paging_kernel_page_directory;
+        paging_switch_directory(&_paging_kernel_page_directory);
+
         // Find next process
         uint32_t next_pid = scheduler_select_next();
         if (next_pid != 0) {
@@ -237,7 +241,13 @@ void scheduler_tick(struct InterruptFrame *frame) {
             if (next != NULL) {
                 scheduler_load_context(frame, next);
                 next->state = PROCESS_STATE_RUNNING;
+                next->time_quantum = DEFAULT_TIME_QUANTUM;
                 current_process_pid = next_pid;
+
+                // Switch to the new process's page directory
+                if (next->page_directory != NULL) {
+                    paging_switch_directory(next->page_directory);
+                }
             }
         }
     }

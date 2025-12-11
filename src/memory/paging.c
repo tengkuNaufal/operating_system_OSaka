@@ -228,3 +228,82 @@ bool paging_free_user_page_frame(struct PageDirectory *page_dir, void *virtual_a
     return true;
 }
 
+/* === Per-Process Page Directory Support === */
+
+/* Pool of page directories for user processes */
+/* Each page directory must be 4KB aligned */
+#define MAX_USER_PAGE_DIRS 16
+__attribute__((aligned(0x1000))) static struct PageDirectory user_page_dirs[MAX_USER_PAGE_DIRS];
+static bool user_page_dir_used[MAX_USER_PAGE_DIRS] = {false};
+
+struct PageDirectory* paging_create_user_page_directory(void) {
+    /* Find a free page directory slot */
+    int slot = -1;
+    for (int i = 0; i < MAX_USER_PAGE_DIRS; i++) {
+        if (!user_page_dir_used[i]) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot < 0) return NULL;  /* No free slots */
+
+    struct PageDirectory *new_pd = &user_page_dirs[slot];
+
+    /* Clear the entire page directory */
+    for (int i = 0; i < PAGE_ENTRY_COUNT; i++) {
+        uint32_t *entry = (uint32_t *)&new_pd->table[i];
+        *entry = 0;
+    }
+
+    /* Copy kernel mapping (entry 0x300 = virtual 0xC0000000) from kernel page directory */
+    /* This maps the kernel's higher half so syscalls work */
+    new_pd->table[0x300] = _paging_kernel_page_directory.table[0x300];
+
+    /* Allocate a user page frame at virtual address 0 for this process */
+    if (!paging_allocate_user_page_frame(new_pd, (void *)0)) {
+        /* Failed to allocate - return NULL */
+        return NULL;
+    }
+
+    user_page_dir_used[slot] = true;
+    return new_pd;
+}
+
+void paging_free_user_page_directory(struct PageDirectory *page_dir) {
+    if (!page_dir) return;
+
+    /* Find which slot this is */
+    int slot = -1;
+    for (int i = 0; i < MAX_USER_PAGE_DIRS; i++) {
+        if (&user_page_dirs[i] == page_dir) {
+            slot = i;
+            break;
+        }
+    }
+
+    /* If it's the kernel page directory, don't free it */
+    if (page_dir == &_paging_kernel_page_directory) return;
+
+    /* Free user page at address 0 if present */
+    if (page_dir->table[0].flag.present_bit && page_dir->table[0].flag.user_bit) {
+        paging_free_user_page_frame(page_dir, (void *)0);
+    }
+
+    if (slot >= 0) {
+        user_page_dir_used[slot] = false;
+    }
+}
+
+void paging_switch_directory(struct PageDirectory *page_dir) {
+    if (!page_dir) return;
+
+    /* Convert virtual address to physical address.
+     * Kernel runs at virtual 0xC0000000+ but is loaded at physical 0x100000+.
+     * Virtual address - 0xC0000000 = Physical address.
+     * CR3 requires the physical address of the page directory. */
+    uint32_t pd_phys = (uint32_t)page_dir - 0xC0000000;
+
+    /* Load CR3 with the physical address of the page directory */
+    __asm__ volatile("mov %0, %%cr3" : : "r"(pd_phys) : "memory");
+}
+

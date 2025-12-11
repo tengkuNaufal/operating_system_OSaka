@@ -2201,47 +2201,52 @@ static void cmd_kill(char *args) {
     }
 }
 
-// exec - execute a program
+// exec - execute a program (spawns a NEW process, doesn't replace shell)
 static void cmd_exec(char *args) {
     if (!args || !args[0]) {
         sys_puts("exec: missing program name\n", 0xC, 0x0);
         return;
     }
-    
-    // Check if file exists
+
+    // Check if file exists in current directory first
     uint8_t type;
+    uint32_t parent_inode = current_dir_inode;
     uint32_t inode = find_in_dir(current_dir_inode, args, str_len(args), &type);
-    
+
     if (inode == 0) {
         // Try root directory
         inode = find_in_dir(1, args, str_len(args), &type);
+        if (inode != 0) {
+            parent_inode = 1;
+        }
     }
-    
+
     if (inode == 0) {
         sys_puts("exec: '", 0xC, 0x0);
         sys_puts(args, 0xC, 0x0);
         sys_puts("': not found\n", 0xC, 0x0);
         return;
     }
-    
+
     if (type == EXT2_FT_DIR) {
         sys_puts("exec: '", 0xC, 0x0);
         sys_puts(args, 0xC, 0x0);
         sys_puts("': is a directory\n", 0xC, 0x0);
         return;
     }
-    
-    // Create new process
+
+    // Spawn a NEW process (doesn't replace shell!)
     struct EXT2DriverRequest req = {
         .buf = (void *)0,
         .name = args,
         .name_len = (uint8_t)str_len(args),
-        .parent_inode = (inode == find_in_dir(current_dir_inode, args, str_len(args), &type)) ? current_dir_inode : 1,
+        .parent_inode = parent_inode,
         .buffer_size = 0,
         .is_directory = false
     };
-    
-    uint32_t new_pid = sys_exec(&req);
+
+    // Use sys_spawn instead of sys_exec to create a new process
+    uint32_t new_pid = sys_spawn(&req);
     if (new_pid != 0) {
         sys_puts("[Process started: PID ", 0xA, 0x0);
         print_num(new_pid, 0xA, 0x0);

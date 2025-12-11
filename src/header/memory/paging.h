@@ -140,11 +140,33 @@ bool paging_allocate_user_page_frame(struct PageDirectory *page_dir, void *virtu
 
 /**
  * Deallocate single user page frame in page directory
- * 
+ *
  * @param page_dir      Page directory to update
  * @param virtual_addr  Virtual address to be allocated
  * @return              Will return true if success, false otherwise
  */
 bool paging_free_user_page_frame(struct PageDirectory *page_dir, void *virtual_addr);
+
+/**
+ * Create a new page directory for a user process
+ * Copies kernel mappings and allocates user space at virtual address 0
+ *
+ * @return Pointer to new page directory, or NULL on failure
+ */
+struct PageDirectory* paging_create_user_page_directory(void);
+
+/**
+ * Free a user page directory and its associated physical frame
+ *
+ * @param page_dir Page directory to free
+ */
+void paging_free_user_page_directory(struct PageDirectory *page_dir);
+
+/**
+ * Switch to a different page directory (updates CR3)
+ *
+ * @param page_dir Page directory to switch to
+ */
+void paging_switch_directory(struct PageDirectory *page_dir);
 
 #endif

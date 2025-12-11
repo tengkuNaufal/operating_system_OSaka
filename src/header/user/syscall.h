@@ -26,6 +26,7 @@
 #define SYSCALL_KILL        17
 #define SYSCALL_GET_RTC     18
 #define SYSCALL_PUTCHAR_AT  19  // Write char at position without cursor movement
+#define SYSCALL_SPAWN       20  // Create new process without replacing current
 
 // EXT2 driver request structure (matches kernel definition)
 struct EXT2DriverRequest {
@@ -152,6 +153,12 @@ static inline uint32_t sys_get_rtc(void) {
 static inline void sys_putchar_at(uint8_t row, uint8_t col, char c, uint8_t fg, uint8_t bg) {
     uint32_t pos_color = ((uint32_t)row << 24) | ((uint32_t)col << 16) | ((uint32_t)fg << 8) | bg;
     syscall(SYSCALL_PUTCHAR_AT, pos_color, (uint32_t)c, 0);
+}
+
+// Spawn a new process (returns new PID or 0 on failure)
+// Unlike exec, this creates a NEW process without replacing the current one
+static inline uint32_t sys_spawn(struct EXT2DriverRequest *request) {
+    return (uint32_t)syscall(SYSCALL_SPAWN, (uint32_t)request, 0, 0);
 }
 
 #endif

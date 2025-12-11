@@ -34,6 +34,7 @@
 #define SYSCALL_PS          16
 #define SYSCALL_KILL        17
 #define SYSCALL_GET_RTC     18
+#define SYSCALL_SPAWN       20  // Create new process without replacing current
 
 // CMOS/RTC ports
 #define CMOS_ADDRESS  0x70
@@ -408,9 +409,20 @@ static void syscall_handler(struct InterruptFrame *frame) {
             uint8_t fg = (arg1 >> 8) & 0xFF;
             uint8_t bg = arg1 & 0xFF;
             char c = (char)arg2;
-            
+
             // Write directly to framebuffer without changing cursor
             framebuffer_write(row, col, c, fg, bg);
+            break;
+        }
+        case SYSCALL_SPAWN: {
+            // Spawn a new process WITHOUT replacing current process
+            // arg1 = pointer to EXT2DriverRequest
+            // Returns: new PID on success, 0 on failure
+            struct EXT2DriverRequest *req = (struct EXT2DriverRequest *)arg1;
+
+            // Use process_create to make a NEW process
+            // This allocates new memory and loads the executable there
+            retval = (int32_t)process_create(*req);
             break;
         }
         default:
