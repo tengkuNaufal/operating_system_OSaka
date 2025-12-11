@@ -749,169 +749,76 @@
 
 | TC# | Test Name | Result | Notes |
 |-----|-----------|--------|-------|
-| 01 | pwd basic | ☐ | |
-| 02 | ls basic | ☐ | |
-| 03 | mkdir single | ☐ | |
-| 04 | mkdir nested | ☐ | |
-| 05 | cd subdirectory | ☐ | |
-| 06 | cd parent (..) | ☐ | |
-| 07 | cd absolute path | ☐ | |
-| 08 | touch create | ☐ | |
-| 09 | echo redirect | ☐ | |
-| 10 | echo append | ☐ | |
-| 11 | cat display | ☐ | |
-| 12 | cp file | ☐ | |
-| 13 | cp -r directory | ☐ | |
-| 14 | mv rename | ☐ | |
-| 15 | rm file | ☐ | |
-| 16 | rm -r directory | ☐ | |
-| 17 | find recursive | ☐ | |
-| 18 | find -name | ☐ | |
-| 19 | find -type | ☐ | |
-| 20 | grep basic | ☐ | |
-| 21 | grep -i case | ☐ | |
-| 22 | grep -n lines | ☐ | |
-| 23 | whereis | ☐ | |
-| 24 | ps list | ☐ | |
-| 25 | exec program | ☐ | |
-| 26 | kill process | ☐ | |
-| 27 | clock uptime | ☐ | |
-| 28 | cd nonexistent | ☐ | |
-| 29 | cat nonexistent | ☐ | |
-| 30 | mkdir exists | ☐ | |
-| 31 | rm nonexistent | ☐ | |
-| 32 | empty command | ☐ | |
-| 33 | invalid command | ☐ | |
-| 34 | mkdir no args | ☐ | |
-| 35 | cp missing dest | ☐ | |
-| 36 | kill invalid pid | ☐ | |
-| 37 | kill shell | ☐ | |
-| 38 | grep no pattern | ☐ | |
-| 39 | exec nonexistent | ☐ | |
-| 40 | cat relative path | ☐ | |
-| 41 | ls absolute path | ☐ | |
-| 42 | multiple cd pwd | ☐ | |
-| 43 | clear screen | ☐ | |
-| 44 | help list | ☐ | |
-| 45 | man page | ☐ | |
-| 46 | ls \| grep | ☐ | |
-| 47 | cat \| grep | ☐ | |
-| 48 | ls \| head | ☐ | |
-| 49 | ls \| tail | ☐ | |
-| 50 | ls \| wc -l | ☐ | |
-| 51 | ls \| wc (all) | ☐ | |
-| 52 | ls \| sort | ☐ | |
-| 53 | ls \| sort -r | ☐ | |
-| 54 | ls \| sort \| uniq | ☐ | |
-| 55 | ls \| grep \| sort | ☐ | |
-| 56 | cat \| grep \| wc | ☐ | |
-| 57 | find \| grep \| sort \| head | ☐ | |
-| 58 | find \| wc -l | ☐ | |
-| 59 | grep -i pipeline | ☐ | |
-| 60 | empty pipeline result | ☐ | |
-| 61 | head default | ☐ | |
-| 62 | tail default | ☐ | |
-| 63 | wc -w | ☐ | |
-| 64 | wc -c | ☐ | |
-| 65 | 5-stage pipeline | ☐ | |
-| 66 | exec foreground | ☐ | |
-| 67 | exec background | ☐ | |
-| 68 | bg process ps | ☐ | |
-| 69 | kill bg process | ☐ | |
-| 70 | multiple bg procs | ☐ | |
-
----
-
-## Quick Test Script (Copy-Paste Sequence)
-
-```
-# Basic filesystem setup
-pwd
-ls
-mkdir testdir
-ls
-cd testdir
-pwd
-
-# File operations
-touch file1.txt
-echo "Hello World" > hello.txt
-cat hello.txt
-echo "Line 2" >> hello.txt
-cat hello.txt
-
-# Copy and move
-cp hello.txt copy.txt
-cat copy.txt
-mv copy.txt renamed.txt
-ls
-rm file1.txt
-ls
-
-# Search operations
-cd /
-mkdir -p search/sub1/sub2
-touch search/file.txt
-touch search/sub1/data.log
-find search
-find search -type d
-whereis shell
-
-# Pipeline operations - Basic
-touch a.txt
-touch b.txt
-touch c.log
-ls | grep txt
-ls | wc -l
-ls | sort
-ls | sort -r
-
-# Pipeline operations - Multi-stage
-ls | grep txt | sort
-ls | grep txt | wc -l
-
-# Pipeline operations - head/tail
-echo "line1" > big.txt
-echo "line2" >> big.txt
-echo "line3" >> big.txt
-echo "line4" >> big.txt
-echo "line5" >> big.txt
-cat big.txt | head -n 3
-cat big.txt | tail -n 2
-cat big.txt | wc
-
-# Process management - Foreground
-ps
-exec snake
-# (Press Q to exit snake)
-ps
-
-# Process management - Background
-exec clock &
-ps
-# (Should show both shell and clock running)
-
-# Edge/negative cases
-cd nonexistent
-cat nofile
-mkdir testdir
-rm ghostfile
-invalidcmd
-grep
-ls | grep nonexistent
-
-# Cleanup
-cd /
-rm -rf testdir
-rm -rf search
-rm -f a.txt b.txt c.log big.txt
-ls
-
-# Utilities
-help
-man ls
-clear
-```
+| 01 | pwd basic | [✓] | |
+| 02 | ls basic | [✓] | |
+| 03 | mkdir single | [✓] | |
+| 04 | mkdir nested | [✓] | |
+| 05 | cd subdirectory | [✓] | |
+| 06 | cd parent (..) | [✓] | |
+| 07 | cd absolute path | [✓] | |
+| 08 | touch create | [✓] | |
+| 09 | echo redirect | [✓] | |
+| 10 | echo append | [✓] | |
+| 11 | cat display | [✓] | |
+| 12 | cp file | [✓] | |
+| 13 | cp -r directory | [✓] | Automatic parsing of srcdir/file.txt isn’t supported yet; create it manually by cd-ing into srcdir |
+| 14 | mv rename | [✓] | |
+| 15 | rm file | [✓] | |
+| 16 | rm -r directory | [✓] | Automatic parsing of deldir/file.txt isn’t supported yet; create it manually by cd-ing into deldir |
+| 17 | find recursive | [✓] | |
+| 18 | find -name | [✓] | |
+| 19 | find -type | [✓] | |
+| 20 | grep basic | [✓] | |
+| 21 | grep -i case | [✓] | |
+| 22 | grep -n lines | [✓] | |
+| 23 | whereis | [✓] | |
+| 24 | ps list | [✓] | |
+| 25 | exec program | [✓] | |
+| 26 | kill process | [✓] | |
+| 27 | clock uptime | [✓] | |
+| 28 | cd nonexistent | [✓] | |
+| 29 | cat nonexistent | [✓] | |
+| 30 | mkdir exists | [✓] | |
+| 31 | rm nonexistent | [✓] | |
+| 32 | empty command | [✓] | |
+| 33 | invalid command | [✓] | |
+| 34 | mkdir no args | [✓] | |
+| 35 | cp missing dest | [✓] | |
+| 36 | kill invalid pid | [✓] | |
+| 37 | kill shell | [✓] | |
+| 38 | grep no pattern | [✓] | |
+| 39 | exec nonexistent | [✓] | |
+| 40 | cat relative path | [✓] | |
+| 41 | ls absolute path | [✓] | |
+| 42 | multiple cd pwd | [✓] | |
+| 43 | clear screen | [✓] | |
+| 44 | help list | [✓] | |
+| 45 | man page | [✓] | |
+| 46 | ls \| grep | [✓] | |
+| 47 | cat \| grep | [✓] | |
+| 48 | ls \| head | [✓] | |
+| 49 | ls \| tail | [✓] | |
+| 50 | ls \| wc -l | [✓] | |
+| 51 | ls \| wc (all) | [✓] | |
+| 52 | ls \| sort | [✓] | |
+| 53 | ls \| sort -r | [✓] | |
+| 54 | ls \| sort \| uniq | [✓] | |
+| 55 | ls \| grep \| sort | [✓] | |
+| 56 | cat \| grep \| wc | [✓] | |
+| 57 | find \| grep \| sort \| head | [✓] | |
+| 58 | find \| wc -l | [✓] | |
+| 59 | grep -i pipeline | [✓] | |
+| 60 | empty pipeline result | [✓] | |
+| 61 | head default | [✓] | |
+| 62 | tail default | [✓] | |
+| 63 | wc -w | [✓] | |
+| 64 | wc -c | [✓] | |
+| 65 | 5-stage pipeline | [✓] | |
+| 66 | exec foreground | [✓] | |
+| 67 | exec background | [✓] | |
+| 68 | bg process ps | [✓] | |
+| 69 | kill bg process | [✓] | |
+| 70 | multiple bg procs | [✓] | |
 
 ---
 
