@@ -11,218 +11,277 @@
 #include "header/driver/disk.h"
 #include "header/memory/paging.h"
 #include "header/filesystem/ext2.h"
+#include "header/process/process.h"
+#include "header/scheduler/scheduler.h"
 
 #define FB_COLS 80
 #define FB_ROWS 25
 
-// Simple wrapper to print a string on framebuffer, line by line.
-static void fb_puts(const char *str, uint8_t fg, uint8_t bg) {
-    static uint8_t row = 0, col = 0;
-    for (size_t i = 0; str[i] != '\0'; i++) {
-        if (str[i] == '\n') {
-            row++;
-            col = 0;
-            continue;
-        }
-        framebuffer_write(row, col, str[i], fg, bg);
-        col++;
-        if (col >= 80) {
-            col = 0;
-            row++;
-        }
-        if (row >= 25) {
-            framebuffer_clear();
-            row = 0;
-        }
-    }
-    framebuffer_set_cursor(row, col);
-}
-
-void fs_test_hello_world(void) {
-    fb_puts("Testing: Write 'hello world' to disk...\n", 0xF, 0x0);
-    
-    /* Write "hello world" to a file in root directory */
-    char hello_data[] = "hello world";
-    struct EXT2DriverRequest hello_req = {
-        .parent_inode = 1,  /* Root directory */
-        .buf = hello_data,
-        .buffer_size = (uint32_t)strlen(hello_data),
-        .name = "hello.txt",
-        .name_len = 9,  /* "hello.txt" = 9 characters */
-        .is_directory = false
-    };
-    
-    if (write(&hello_req) == 0) {
-        fb_puts("Successfully wrote 'hello world' to /hello.txt\n", 0xF, 0x0);
-        
-        /* Read it back to verify */
-        char read_buffer[64];
-        memset(read_buffer, 0, sizeof(read_buffer));
-        struct EXT2DriverRequest read_req = {
-            .buf = read_buffer,
-            .name = "hello.txt",
-            .name_len = 9,
-            .parent_inode = 1,
-            .buffer_size = sizeof(read_buffer),
-            .is_directory = false
-        };
-        
-        if (read(read_req) == 0) {
-            fb_puts("Read back: ", 0xF, 0x0);
-            fb_puts(read_buffer, 0xF, 0x0);
-            fb_puts("\n", 0xF, 0x0);
-            fb_puts("SUCCESS: File written and read correctly!\n", 0xE, 0x0);
-        } else {
-            fb_puts("ERROR: Failed to read back the file\n", 0xC, 0x0);
-        }
-    } else {
-        fb_puts("ERROR: Failed to write 'hello world' to disk\n", 0xC, 0x0);
-    }
-}
-
-void fs_test_crud(void) {
-    fb_puts("Running EXT2 CRUD test...\n", 0xF, 0x0);
-
-    struct EXT2DriverRequest req;
-
-    req.parent_inode = 1;
-    req.buffer_size = 0;
-    req.buf = NULL;
-    req.name = "test";
-    req.name_len = 4;
-    req.is_directory = true;
-    int8_t write_result = write(&req);
-    if (write_result == 0) {
-        fb_puts("Created dir /test\n", 0xF, 0x0);
-    } else {
-        fb_puts("Create /test failed\n", 0xF, 0x0);
-        return;
-    }
-
-    /* Find the inode of the created "test" directory */
-    /* Re-read root inode to get the latest version from disk */
-    struct EXT2Inode root_node;
-    read_inode(1, &root_node);
-    uint32_t test_inode = find_entry_in_dir(&root_node, "test", 4, NULL);
-    if (test_inode == 0) {
-        fb_puts("Failed to find /test inode\n", 0xF, 0x0);
-        return;
-    }
-
-    char filedata[] = "Hello, OS world!";
-    struct EXT2DriverRequest file_req;
-    file_req.parent_inode = test_inode;
-    file_req.buf = filedata;
-    file_req.buffer_size = (uint32_t)strlen(filedata);
-    file_req.name = "hello.txt";
-    file_req.name_len = 9;
-    file_req.is_directory = false;
-    if (write(&file_req) == 0) fb_puts("Created /test/hello.txt\n", 0xF, 0x0);
-    else fb_puts("Create file failed\n", 0xF, 0x0);
-
-    char out[64]; memset(out, 0, sizeof(out));
-    struct EXT2DriverRequest r = {
-        .buf = out,
-        .name = "hello.txt",
-        .name_len = 9,
-        .parent_inode = file_req.parent_inode,
-        .buffer_size = sizeof(out),
-        .is_directory = false
-    };
-    if (read(r) == 0) {
-        fb_puts("Read: ", 0xF, 0x0);
-        fb_puts(out, 0xF, 0x0);
-        fb_puts("\n", 0xF, 0x0);
-    } else fb_puts("Read failed\n", 0xF, 0x0);
-
-    struct EXT2DriverRequest delf = {
-        .name = "hello.txt", .name_len = 9, .parent_inode = file_req.parent_inode, .is_directory = false
-    };
-    if (delete(delf) == 0) fb_puts("Deleted file\n", 0xF, 0x0);
-    else fb_puts("Delete file failed\n", 0xF, 0x0);
-
-    struct EXT2DriverRequest deldir = {
-        .name = "test", .name_len = 4, .parent_inode = 1, .is_directory = true
-    };
-    if (delete(deldir) == 0) fb_puts("Deleted dir /test\n", 0xF, 0x0);
-    else fb_puts("Delete dir failed\n", 0xF, 0x0);
-
-    fb_puts("CRUD test finished\n", 0xF, 0x0);
-}
-
 void kernel_setup(void) {
-
+    // === Stage 1: Core CPU Setup ===
     load_gdt(&_gdt_gdtr);
     pic_remap();
-    activate_keyboard_interrupt();
     initialize_idt();
+    
+    // === Stage 2: Display & Keyboard ===
     framebuffer_clear();
     framebuffer_set_cursor(0, 0);
-
-    struct BlockBuffer b;
-    for (int i = 0; i < 512; i++) b.buf[i] = i % 16;
-    write_blocks(&b, 17, 1);
+    activate_keyboard_interrupt();
+    
+    // === Stage 3: File System ===
     initialize_filesystem_ext2();
     
-    /* Test writing "hello world" to disk */
-    fs_test_hello_world();
+    // === Stage 4: Memory for first user process ===
+    // Allocate first 4 MiB virtual memory (0x0 - 0x3FFFFF) for shell code and data
+    paging_allocate_user_page_frame(&_paging_kernel_page_directory, (uint8_t*) 0);
     
-    /* Run full CRUD test */
-    fs_test_crud();
-
-    int row = 0, col = 0;
-    keyboard_state_activate();
-    while (true) {
-        char c;
-        get_keyboard_buffer(&c);
-        if (c) {
-            if (c == '\b') {
-                // Handle backspace: move cursor back and erase character
-                if (col > 0) {
-                    --col;
-                } else if (row > 0) {
-                    --row;
-                    col = FB_COLS - 1;
-                }
-                framebuffer_write(row, col, ' ', 0xF, 0);
-                framebuffer_set_cursor(row, col);
-            } else if (c == '\n') {
-                // Handle enter: move to next line
-                ++row;
-                col = 0;
-                if (row >= FB_ROWS) {
-                    framebuffer_clear();
-                    row = 0;
-                }
-                framebuffer_set_cursor(row, col);
-            } else {
-                // Handle normal characters
-                framebuffer_write(row, col, c, 0xF, 0);
-                if (col >= FB_COLS - 1) {
-                    ++row;
-                    col = 0;
-                    if (row >= FB_ROWS) {
-                        framebuffer_clear();
-                        row = 0;
-                    }
-                } else {
-                    ++col;
-                }
-                framebuffer_set_cursor(row, col);
-            }
-        }
+    // Note: Don't pre-allocate 0x400000 here - process_create will allocate
+    // memory for new processes dynamically when they are created
+    
+    // === Stage 5: TSS for user mode ===
+    gdt_install_tss();
+    set_tss_register();
+    
+    // === Stage 6: Process Management ===
+    process_init();
+    
+    // === Stage 7: Scheduler ===
+    scheduler_init();
+    
+    // === Stage 8: Load and register shell process ===
+    // Load shell into memory at 0x0
+    struct EXT2DriverRequest request = {
+        .buf                   = (uint8_t*) 0,
+        .name                  = "shell",
+        .parent_inode          = 1,  // Root directory (inode 1)
+        .buffer_size           = 0x100000,
+        .name_len              = 5,
+        .is_directory          = false,
+    };
+    int8_t read_result = read(request);
+    if (read_result != 0) {
+        // Read failed - show error and halt
+        framebuffer_write(0, 0, 'E', 0xC, 0x0);
+        framebuffer_write(0, 1, 'R', 0xC, 0x0);
+        framebuffer_write(0, 2, 'R', 0xC, 0x0);
+        framebuffer_write(0, 3, ':', 0xC, 0x0);
+        framebuffer_write(0, 4, ' ', 0xC, 0x0);
+        framebuffer_write(0, 5, 'S', 0xC, 0x0);
+        framebuffer_write(0, 6, 'H', 0xC, 0x0);
+        framebuffer_write(0, 7, 'E', 0xC, 0x0);
+        framebuffer_write(0, 8, 'L', 0xC, 0x0);
+        framebuffer_write(0, 9, 'L', 0xC, 0x0);
+        while (true);
     }
+    
+    // Create shell as first process (PID 1)
+    // This sets up the process control block but doesn't run it yet
+    struct ProcessControlBlock *shell_pcb = &process_table[0];
+    shell_pcb->pid = 1;
+    shell_pcb->parent_pid = 0;
+    memcpy(shell_pcb->name, "shell", 6);
+    shell_pcb->state = PROCESS_STATE_RUNNING;
+    
+    extern struct PageDirectory _paging_kernel_page_directory;
+    shell_pcb->page_directory = &_paging_kernel_page_directory;
+    shell_pcb->virtual_addr_start = (void *)0;
+    shell_pcb->virtual_addr_end = (void *)(0x400000 - 4);
+    
+    // Setup initial context (will be loaded on iret)
+    shell_pcb->context.gs = GDT_USER_DATA_SEGMENT_SELECTOR | 0x3;
+    shell_pcb->context.fs = GDT_USER_DATA_SEGMENT_SELECTOR | 0x3;
+    shell_pcb->context.es = GDT_USER_DATA_SEGMENT_SELECTOR | 0x3;
+    shell_pcb->context.ds = GDT_USER_DATA_SEGMENT_SELECTOR | 0x3;
+    shell_pcb->context.user_esp = 0x400000 - 4;
+    shell_pcb->context.user_ss = GDT_USER_DATA_SEGMENT_SELECTOR | 0x3;
+    shell_pcb->context.eip = 0;
+    shell_pcb->context.cs = GDT_USER_CODE_SEGMENT_SELECTOR | 0x3;
+    shell_pcb->context.eflags = 0x202;
+    
+    shell_pcb->time_quantum = DEFAULT_TIME_QUANTUM;
+    shell_pcb->total_cpu_time = 0;
+    shell_pcb->current_working_dir = 1;
+    
+    // Initialize kernel stack for shell process
+    memset(shell_pcb->kernel_stack, 0, KERNEL_STACK_SIZE);
+    
+    current_process_pid = 1;
+    process_count = 1;
+    
+    // Set next PID to 2 since shell uses PID 1
+    process_set_next_pid(2);
+    
+    // Enable scheduler (preemptive multitasking starts after iret)
+    scheduler_enable();
+    
+    // === Stage 9: Jump to user mode ===
+    // Set TSS kernel stack pointer to shell's kernel stack
+    _interrupt_tss_entry.esp0 = (uint32_t)&shell_pcb->kernel_stack[KERNEL_STACK_SIZE - 4];
+    
+    // Execute shell - transfers control to user mode
+    kernel_execute_user_program((uint8_t*) 0);
 
+    // Should never reach here
+    while (true);
 }
 
 
+
+
+// // Simple wrapper to print a string on framebuffer, line by line.
+// static void fb_puts(const char *str, uint8_t fg, uint8_t bg) {
+//     static uint8_t row = 0, col = 0;
+//     for (size_t i = 0; str[i] != '\0'; i++) {
+//         if (str[i] == '\n') {
+//             row++;
+//             col = 0;
+//             continue;
+//         }
+//         framebuffer_write(row, col, str[i], fg, bg);
+//         col++;
+//         if (col >= 80) {
+//             col = 0;
+//             row++;
+//         }
+//         if (row >= 25) {
+//             framebuffer_clear();
+//             row = 0;
+//         }
+//     }
+//     framebuffer_set_cursor(row, col);
+// }
+
+// void fs_test_hello_world(void) {
+//     fb_puts("Testing: Write 'hello world' to disk...\n", 0xF, 0x0);
+    
+//     /* Write "hello world" to a file in root directory */
+//     char hello_data[] = "hello world";
+//     struct EXT2DriverRequest hello_req = {
+//         .parent_inode = 1,  /* Root directory */
+//         .buf = hello_data,
+//         .buffer_size = (uint32_t)strlen(hello_data),
+//         .name = "hello.txt",
+//         .name_len = 9,  /* "hello.txt" = 9 characters */
+//         .is_directory = false
+//     };
+    
+//     if (write(&hello_req) == 0) {
+//         fb_puts("Successfully wrote 'hello world' to /hello.txt\n", 0xF, 0x0);
+        
+//         /* Read it back to verify */
+//         char read_buffer[64];
+//         memset(read_buffer, 0, sizeof(read_buffer));
+//         struct EXT2DriverRequest read_req = {
+//             .buf = read_buffer,
+//             .name = "hello.txt",
+//             .name_len = 9,
+//             .parent_inode = 1,
+//             .buffer_size = sizeof(read_buffer),
+//             .is_directory = false
+//         };
+        
+//         if (read(read_req) == 0) {
+//             fb_puts("Read back: ", 0xF, 0x0);
+//             fb_puts(read_buffer, 0xF, 0x0);
+//             fb_puts("\n", 0xF, 0x0);
+//             fb_puts("SUCCESS: File written and read correctly!\n", 0xE, 0x0);
+//         } else {
+//             fb_puts("ERROR: Failed to read back the file\n", 0xC, 0x0);
+//         }
+//     } else {
+//         fb_puts("ERROR: Failed to write 'hello world' to disk\n", 0xC, 0x0);
+//     }
+// }
+
+// void fs_test_crud(void) {
+//     fb_puts("Running EXT2 CRUD test...\n", 0xF, 0x0);
+
+//     struct EXT2DriverRequest req;
+
+//     req.parent_inode = 1;
+//     req.buffer_size = 0;
+//     req.buf = NULL;
+//     req.name = "test";
+//     req.name_len = 4;
+//     req.is_directory = true;
+//     int8_t write_result = write(&req);
+//     if (write_result == 0) {
+//         fb_puts("Created dir /test\n", 0xF, 0x0);
+//     } else {
+//         fb_puts("Create /test failed\n", 0xF, 0x0);
+//         return;
+//     }
+
+//     /* Find the inode of the created "test" directory */
+//     /* Re-read root inode to get the latest version from disk */
+//     struct EXT2Inode root_node;
+//     read_inode(1, &root_node);
+//     uint32_t test_inode = find_entry_in_dir(&root_node, "test", 4, NULL);
+//     if (test_inode == 0) {
+//         fb_puts("Failed to find /test inode\n", 0xF, 0x0);
+//         return;
+//     }
+
+//     char filedata[] = "Hello, OS world!";
+//     struct EXT2DriverRequest file_req;
+//     file_req.parent_inode = test_inode;
+//     file_req.buf = filedata;
+//     file_req.buffer_size = (uint32_t)strlen(filedata);
+//     file_req.name = "hello.txt";
+//     file_req.name_len = 9;
+//     file_req.is_directory = false;
+//     if (write(&file_req) == 0) fb_puts("Created /test/hello.txt\n", 0xF, 0x0);
+//     else fb_puts("Create file failed\n", 0xF, 0x0);
+
+//     char out[64]; memset(out, 0, sizeof(out));
+//     struct EXT2DriverRequest r = {
+//         .buf = out,
+//         .name = "hello.txt",
+//         .name_len = 9,
+//         .parent_inode = file_req.parent_inode,
+//         .buffer_size = sizeof(out),
+//         .is_directory = false
+//     };
+//     if (read(r) == 0) {
+//         fb_puts("Read: ", 0xF, 0x0);
+//         fb_puts(out, 0xF, 0x0);
+//         fb_puts("\n", 0xF, 0x0);
+//     } else fb_puts("Read failed\n", 0xF, 0x0);
+
+//     struct EXT2DriverRequest delf = {
+//         .name = "hello.txt", .name_len = 9, .parent_inode = file_req.parent_inode, .is_directory = false
+//     };
+//     if (delete(delf) == 0) fb_puts("Deleted file\n", 0xF, 0x0);
+//     else fb_puts("Delete file failed\n", 0xF, 0x0);
+
+//     struct EXT2DriverRequest deldir = {
+//         .name = "test", .name_len = 4, .parent_inode = 1, .is_directory = true
+//     };
+//     if (delete(deldir) == 0) fb_puts("Deleted dir /test\n", 0xF, 0x0);
+//     else fb_puts("Delete dir failed\n", 0xF, 0x0);
+
+//     fb_puts("CRUD test finished\n", 0xF, 0x0);
+// }
+
 // void kernel_setup(void) {
+
 //     load_gdt(&_gdt_gdtr);
 //     pic_remap();
-//     initialize_idt();
 //     activate_keyboard_interrupt();
+//     initialize_idt();
 //     framebuffer_clear();
 //     framebuffer_set_cursor(0, 0);
+
+//     struct BlockBuffer b;
+//     for (int i = 0; i < 512; i++) b.buf[i] = i % 16;
+//     write_blocks(&b, 17, 1);
+//     initialize_filesystem_ext2();
+    
+//     /* Test writing "hello world" to disk */
+//     fs_test_hello_world();
+    
+//     /* Run full CRUD test */
+//     fs_test_crud();
 
 //     int row = 0, col = 0;
 //     keyboard_state_activate();
@@ -230,17 +289,46 @@ void kernel_setup(void) {
 //         char c;
 //         get_keyboard_buffer(&c);
 //         if (c) {
-//             framebuffer_write(row, col, c, 0xF, 0);
-//             if (col >= 80) {
+//             if (c == '\b') {
+//                 // Handle backspace: move cursor back and erase character
+//                 if (col > 0) {
+//                     --col;
+//                 } else if (row > 0) {
+//                     --row;
+//                     col = FB_COLS - 1;
+//                 }
+//                 framebuffer_write(row, col, ' ', 0xF, 0);
+//                 framebuffer_set_cursor(row, col);
+//             } else if (c == '\n') {
+//                 // Handle enter: move to next line
 //                 ++row;
 //                 col = 0;
+//                 if (row >= FB_ROWS) {
+//                     framebuffer_clear();
+//                     row = 0;
+//                 }
+//                 framebuffer_set_cursor(row, col);
 //             } else {
-//                 ++col;
+//                 // Handle normal characters
+//                 framebuffer_write(row, col, c, 0xF, 0);
+//                 if (col >= FB_COLS - 1) {
+//                     ++row;
+//                     col = 0;
+//                     if (row >= FB_ROWS) {
+//                         framebuffer_clear();
+//                         row = 0;
+//                     }
+//                 } else {
+//                     ++col;
+//                 }
+//                 framebuffer_set_cursor(row, col);
 //             }
-//            framebuffer_set_cursor(row, col);
 //         }
 //     }
+
 // }
+
+
 
 // void kernel_setup(void) {
 //     load_gdt(&_gdt_gdtr);

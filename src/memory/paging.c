@@ -36,8 +36,15 @@ void update_page_directory_entry(
     struct PageDirectoryEntryFlag flag
 ) {
     uint32_t page_index = ((uint32_t) virtual_addr >> 22) & 0x3FF;
+    uint32_t phys_addr = (uint32_t)(uintptr_t) physical_addr;
+    
     page_dir->table[page_index].flag          = flag;
-    page_dir->table[page_index].lower_address = ((uint32_t) physical_addr >> 22) & 0x3FF;
+    page_dir->table[page_index].lower_address = (phys_addr >> 22) & 0x3FF;
+    page_dir->table[page_index].higher_address = 0;
+    page_dir->table[page_index].pat = 0;
+    page_dir->table[page_index].reserved = 0;
+    page_dir->table[page_index].global_page = 0;
+    page_dir->table[page_index].ignored = 0;
     flush_single_tlb(virtual_addr);
 }
 
@@ -80,8 +87,30 @@ bool paging_allocate_user_page_frame(struct PageDirectory *page_dir, void *virtu
     uint32_t page_index = (va >> 22) & 0x3FF;
 
     /* Cek apakah PDE sudah terpakai (present). */
+    /* Allow replacement if entry [0] exists but doesn't have user_bit (old identity mapping) */
     if (page_dir->table[page_index].flag.present_bit) {
-        return false;
+        if (page_index == 0 && page_dir->table[page_index].flag.user_bit == 0) {
+            // Entry [0] exists but is old identity mapping (no user_bit) - clear it properly
+            // Clear all fields of the entry
+            page_dir->table[page_index].flag.present_bit = 0;
+            page_dir->table[page_index].flag.write_bit = 0;
+            page_dir->table[page_index].flag.user_bit = 0;
+            page_dir->table[page_index].flag.write_through = 0;
+            page_dir->table[page_index].flag.cache_disabled = 0;
+            page_dir->table[page_index].flag.accessed = 0;
+            page_dir->table[page_index].flag.dirty = 0;
+            page_dir->table[page_index].flag.use_pagesize_4_mb = 0;
+            page_dir->table[page_index].global_page = 0;
+            page_dir->table[page_index].ignored = 0;
+            page_dir->table[page_index].pat = 0;
+            page_dir->table[page_index].reserved = 0;
+            page_dir->table[page_index].higher_address = 0;
+            page_dir->table[page_index].lower_address = 0;
+            flush_single_tlb(virtual_addr);
+        } else {
+            // Entry already present and is a valid user entry - cannot allocate
+            return false;
+        }
     }
 
     /* Pastikan last_allocated_idx valid */
@@ -129,6 +158,13 @@ bool paging_allocate_user_page_frame(struct PageDirectory *page_dir, void *virtu
 
     // Hitung physical base address
     void *physical_addr = (void *)(uintptr_t)(i * (uint32_t)PAGE_FRAME_SIZE);
+
+    /* Pastikan entry sudah benar-benar clear sebelum update */
+    if (page_dir->table[page_index].flag.present_bit != 0) {
+        // Force clear if somehow still present
+        page_dir->table[page_index].flag.present_bit = 0;
+        flush_single_tlb(virtual_addr);
+    }
 
     /* Update PDE (pastikan fungsi ini juga men-set proper fields dan melakukan flush TLB jika perlu) */
     update_page_directory_entry(page_dir, physical_addr, virtual_addr, flag);
@@ -190,5 +226,84 @@ bool paging_free_user_page_frame(struct PageDirectory *page_dir, void *virtual_a
     flush_single_tlb(virtual_addr);
 
     return true;
+}
+
+/* === Per-Process Page Directory Support === */
+
+/* Pool of page directories for user processes */
+/* Each page directory must be 4KB aligned */
+#define MAX_USER_PAGE_DIRS 16
+__attribute__((aligned(0x1000))) static struct PageDirectory user_page_dirs[MAX_USER_PAGE_DIRS];
+static bool user_page_dir_used[MAX_USER_PAGE_DIRS] = {false};
+
+struct PageDirectory* paging_create_user_page_directory(void) {
+    /* Find a free page directory slot */
+    int slot = -1;
+    for (int i = 0; i < MAX_USER_PAGE_DIRS; i++) {
+        if (!user_page_dir_used[i]) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot < 0) return NULL;  /* No free slots */
+
+    struct PageDirectory *new_pd = &user_page_dirs[slot];
+
+    /* Clear the entire page directory */
+    for (int i = 0; i < PAGE_ENTRY_COUNT; i++) {
+        uint32_t *entry = (uint32_t *)&new_pd->table[i];
+        *entry = 0;
+    }
+
+    /* Copy kernel mapping (entry 0x300 = virtual 0xC0000000) from kernel page directory */
+    /* This maps the kernel's higher half so syscalls work */
+    new_pd->table[0x300] = _paging_kernel_page_directory.table[0x300];
+
+    /* Allocate a user page frame at virtual address 0 for this process */
+    if (!paging_allocate_user_page_frame(new_pd, (void *)0)) {
+        /* Failed to allocate - return NULL */
+        return NULL;
+    }
+
+    user_page_dir_used[slot] = true;
+    return new_pd;
+}
+
+void paging_free_user_page_directory(struct PageDirectory *page_dir) {
+    if (!page_dir) return;
+
+    /* Find which slot this is */
+    int slot = -1;
+    for (int i = 0; i < MAX_USER_PAGE_DIRS; i++) {
+        if (&user_page_dirs[i] == page_dir) {
+            slot = i;
+            break;
+        }
+    }
+
+    /* If it's the kernel page directory, don't free it */
+    if (page_dir == &_paging_kernel_page_directory) return;
+
+    /* Free user page at address 0 if present */
+    if (page_dir->table[0].flag.present_bit && page_dir->table[0].flag.user_bit) {
+        paging_free_user_page_frame(page_dir, (void *)0);
+    }
+
+    if (slot >= 0) {
+        user_page_dir_used[slot] = false;
+    }
+}
+
+void paging_switch_directory(struct PageDirectory *page_dir) {
+    if (!page_dir) return;
+
+    /* Convert virtual address to physical address.
+     * Kernel runs at virtual 0xC0000000+ but is loaded at physical 0x100000+.
+     * Virtual address - 0xC0000000 = Physical address.
+     * CR3 requires the physical address of the page directory. */
+    uint32_t pd_phys = (uint32_t)page_dir - 0xC0000000;
+
+    /* Load CR3 with the physical address of the page directory */
+    __asm__ volatile("mov %0, %%cr3" : : "r"(pd_phys) : "memory");
 }
 

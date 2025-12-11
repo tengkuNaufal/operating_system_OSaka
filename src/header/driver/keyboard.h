@@ -54,6 +54,14 @@ void keyboard_state_deactivate(void);
 // Get keyboard buffer value and flush the buffer - @param buf Pointer to char buffer
 void get_keyboard_buffer(char *buf);
 
+/**
+ * Handle keyboard input with backspace, enter, and shift support
+ * Updates cursor position and displays characters on framebuffer
+ * @param row Pointer to current row position
+ * @param col Pointer to current column position
+ */
+void handle_keyboard_input(int *row, int *col);
+
 /* -- Keyboard Interrupt Service Routine -- */
 
 /**

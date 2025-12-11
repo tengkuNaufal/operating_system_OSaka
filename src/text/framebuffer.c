@@ -41,3 +41,24 @@ void framebuffer_clear(void) {
     // Reset posisi kursor ke pojok kiri atas
     framebuffer_set_cursor(0, 0);
 }
+
+void framebuffer_scroll(void) {
+    volatile uint8_t *fb = FRAMEBUFFER_MEMORY_OFFSET;
+    
+    // Copy each row up (row i+1 → row i)
+    for (int row = 0; row < FB_HEIGHT - 1; row++) {
+        for (int col = 0; col < FB_WIDTH; col++) {
+            int src = ((row + 1) * FB_WIDTH + col) * 2;
+            int dst = (row * FB_WIDTH + col) * 2;
+            fb[dst] = fb[src];         // character
+            fb[dst + 1] = fb[src + 1]; // color attribute
+        }
+    }
+    
+    // Clear last row
+    for (int col = 0; col < FB_WIDTH; col++) {
+        int offset = ((FB_HEIGHT - 1) * FB_WIDTH + col) * 2;
+        fb[offset] = ' ';
+        fb[offset + 1] = 0x07; // gray on black
+    }
+}

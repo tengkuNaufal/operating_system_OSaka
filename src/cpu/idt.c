@@ -50,6 +50,15 @@ void initialize_idt(void) {
         );
     }
 
+    // Set INT 0x3F (63) as syscall gate with privilege 3 (user can invoke)
+    // Note: 0x30 conflicts with PIC2_OFFSET + IRQ_CMOS, so we use 0x3F
+    set_interrupt_gate(
+        0x3F,
+        isr_stub_table[0x3F],
+        GDT_KERNEL_CODE_SEGMENT_SELECTOR,
+        3 // privilege 3 - user mode can call this interrupt
+    );
+
     // Load IDT ke CPU register dan enable interrupt global
     __asm__ volatile("lidt %0" : : "m"(_idt_idtr));
     __asm__ volatile("sti");
