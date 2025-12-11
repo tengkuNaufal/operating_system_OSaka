@@ -158,8 +158,6 @@ make iso
 ```
 make run
 ```
-
-### Debugging
 # Run with GDB debugging support
 ```
 make run  # Then in another terminal:
