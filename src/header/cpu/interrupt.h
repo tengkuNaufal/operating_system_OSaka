@@ -63,32 +63,45 @@
 /**
  * CPURegister, store CPU registers values.
  * 
- * @param index   CPU index register (di, si)
- * @param stack   CPU stack register (bp, sp)
- * @param general CPU general purpose register (a, b, c, d)
- * @param segment CPU extra segment register (gs, fs, es, ds)
+ * Stack layout after all pushes (low to high address):
+ * 
+ * Assembly pushes in this order:
+ * 1. push ds, push es, push fs, push gs (segment registers)
+ * 2. pushad (general registers)
+ * 
+ * So on the stack from LOW address to HIGH address (struct order):
+ * [ESP+0]  EDI  (pushad pushes in reverse order, so EDI is at lowest addr)
+ * [ESP+4]  ESI
+ * [ESP+8]  EBP
+ * [ESP+12] ESP (original)
+ * [ESP+16] EBX
+ * [ESP+20] EDX
+ * [ESP+24] ECX
+ * [ESP+28] EAX
+ * [ESP+32] GS   (pushed last before pushad = highest addr of segments)
+ * [ESP+36] FS
+ * [ESP+40] ES
+ * [ESP+44] DS   (pushed first = highest addr)
+ * [ESP+48] int_number
+ * [ESP+52] error_code
+ * ...
  */
 struct CPURegister {
-    struct {
-        uint32_t edi;
-        uint32_t esi;
-    } __attribute__((packed)) index;
-    struct {
-        uint32_t esp;
-        uint32_t ebp;
-    } __attribute__((packed)) stack;
-    struct {
-        uint32_t ebx;
-        uint32_t edx;
-        uint32_t ecx;
-        uint32_t eax;
-    } __attribute__((packed)) general;
-    struct {
-        uint32_t gs;
-        uint32_t fs;
-        uint32_t es;
-        uint32_t ds;
-    } __attribute__((packed)) segment;
+    // pushad result (low to high address):
+    uint32_t edi;
+    uint32_t esi;
+    uint32_t ebp;
+    uint32_t esp;  // ESP value at time of pushad (not useful)
+    uint32_t ebx;
+    uint32_t edx;
+    uint32_t ecx;
+    uint32_t eax;
+    // Segment registers (pushed before pushad, so gs is at lower addr than ds)
+    // push ds, push es, push fs, push gs -> gs at lowest, ds at highest
+    uint32_t gs;
+    uint32_t fs;
+    uint32_t es;
+    uint32_t ds;
 } __attribute__((packed));
 
 /**
@@ -102,12 +115,16 @@ struct CPURegister {
  * @param eip        Instruction pointer where interrupt is raised
  * @param cs         Code segment selector where interrupt is raised
  * @param eflags     CPU eflags register when interrupt is raised
+ * @param user_esp   User stack pointer (only for inter-privilege interrupt)
+ * @param user_ss    User stack segment (only for inter-privilege interrupt)
  */
 struct InterruptStack {
     uint32_t error_code;
     uint32_t eip;
     uint32_t cs;
     uint32_t eflags;
+    uint32_t user_esp;  // For inter-privilege interrupt (Ring 3 -> Ring 0)
+    uint32_t user_ss;   // For inter-privilege interrupt (Ring 3 -> Ring 0)
 } __attribute__((packed));
 
 /**
@@ -152,7 +169,7 @@ void pic_remap(void);
  * Again, this function is not for normal function call, all parameter will be automatically set when interrupt is called.
  * @param frame Information about CPU during interrupt is raised
  */
-void main_interrupt_handler(struct InterruptFrame frame);
+void main_interrupt_handler(struct InterruptFrame *frame);
 
 /**
  * TSSEntry, Task State Segment. Used when jumping back to ring 0 / kernel
