@@ -24,6 +24,8 @@
 #define SYSCALL_GET_TICK    15
 #define SYSCALL_PS          16
 #define SYSCALL_KILL        17
+#define SYSCALL_GET_RTC     18
+#define SYSCALL_PUTCHAR_AT  19  // Write char at position without cursor movement
 
 // EXT2 driver request structure (matches kernel definition)
 struct EXT2DriverRequest {
@@ -137,6 +139,19 @@ static inline int32_t sys_ps(char *buffer, uint32_t buffer_size) {
 // Kill a process by PID (returns 0 on success, -1 on failure)
 static inline int32_t sys_kill(uint32_t pid) {
     return syscall(SYSCALL_KILL, pid, 0, 0);
+}
+
+// Get RTC time (returns hours << 16 | minutes << 8 | seconds)
+static inline uint32_t sys_get_rtc(void) {
+    return (uint32_t)syscall(SYSCALL_GET_RTC, 0, 0, 0);
+}
+
+// Put character at specific position without moving cursor
+// arg1 = (row << 24) | (col << 16) | (fg << 8) | bg
+// arg2 = character
+static inline void sys_putchar_at(uint8_t row, uint8_t col, char c, uint8_t fg, uint8_t bg) {
+    uint32_t pos_color = ((uint32_t)row << 24) | ((uint32_t)col << 16) | ((uint32_t)fg << 8) | bg;
+    syscall(SYSCALL_PUTCHAR_AT, pos_color, (uint32_t)c, 0);
 }
 
 #endif

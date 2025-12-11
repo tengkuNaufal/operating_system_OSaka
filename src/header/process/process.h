@@ -147,6 +147,14 @@ void process_set_state(uint32_t pid, ProcessState new_state);
 uint32_t process_generate_pid(void);
 
 /**
+ * Set the next PID to be generated
+ * Used after manually creating shell process in kernel
+ * 
+ * @param pid The next PID value
+ */
+void process_set_next_pid(uint32_t pid);
+
+/**
  * Find a free slot in the process table
  * 
  * @return Index of free slot, or -1 if table is full

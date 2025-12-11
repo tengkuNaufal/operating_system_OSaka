@@ -35,8 +35,8 @@ void kernel_setup(void) {
     // Allocate first 4 MiB virtual memory (0x0 - 0x3FFFFF) for shell code and data
     paging_allocate_user_page_frame(&_paging_kernel_page_directory, (uint8_t*) 0);
     
-    // Allocate second 4 MiB page (0x400000 - 0x7FFFFF) for additional processes
-    paging_allocate_user_page_frame(&_paging_kernel_page_directory, (uint8_t*) 0x400000);
+    // Note: Don't pre-allocate 0x400000 here - process_create will allocate
+    // memory for new processes dynamically when they are created
     
     // === Stage 5: TSS for user mode ===
     gdt_install_tss();
@@ -102,15 +102,21 @@ void kernel_setup(void) {
     shell_pcb->total_cpu_time = 0;
     shell_pcb->current_working_dir = 1;
     
+    // Initialize kernel stack for shell process
+    memset(shell_pcb->kernel_stack, 0, KERNEL_STACK_SIZE);
+    
     current_process_pid = 1;
     process_count = 1;
+    
+    // Set next PID to 2 since shell uses PID 1
+    process_set_next_pid(2);
     
     // Enable scheduler (preemptive multitasking starts after iret)
     scheduler_enable();
     
     // === Stage 9: Jump to user mode ===
-    // Set TSS kernel stack pointer for this process
-    set_tss_kernel_current_stack();
+    // Set TSS kernel stack pointer to shell's kernel stack
+    _interrupt_tss_entry.esp0 = (uint32_t)&shell_pcb->kernel_stack[KERNEL_STACK_SIZE - 4];
     
     // Execute shell - transfers control to user mode
     kernel_execute_user_program((uint8_t*) 0);

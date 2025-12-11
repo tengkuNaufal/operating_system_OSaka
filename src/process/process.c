@@ -32,6 +32,10 @@ uint32_t process_generate_pid(void) {
     return next_pid++;
 }
 
+void process_set_next_pid(uint32_t pid) {
+    next_pid = pid;
+}
+
 int process_find_free_slot(void) {
     for (int i = 0; i < MAX_PROCESS_COUNT; i++) {
         if (process_table[i].state == PROCESS_STATE_EMPTY) {
@@ -145,6 +149,9 @@ uint32_t process_create(struct EXT2DriverRequest request) {
     // EFLAGS: Enable interrupts (IF flag)
     pcb->context.eflags = 0x202;  // IF set, reserved bit 1 set
     
+    // Initialize kernel stack for this process
+    memset(pcb->kernel_stack, 0, KERNEL_STACK_SIZE);
+    
     // Set initial state
     pcb->state = PROCESS_STATE_READY;
     pcb->time_quantum = 5;  // Default quantum
@@ -191,6 +198,9 @@ uint32_t process_create_user_process(void *entry_point, const char *name, uint32
     pcb->context.eip = (uint32_t)entry_point;
     pcb->context.cs = GDT_USER_CODE_SEGMENT_SELECTOR | 0x3;
     pcb->context.eflags = 0x202;
+    
+    // Initialize kernel stack for this process
+    memset(pcb->kernel_stack, 0, KERNEL_STACK_SIZE);
     
     pcb->state = PROCESS_STATE_READY;
     pcb->time_quantum = 5;
