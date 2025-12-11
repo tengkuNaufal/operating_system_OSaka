@@ -27,6 +27,8 @@
 #define SYSCALL_GET_RTC     18
 #define SYSCALL_PUTCHAR_AT  19  // Write char at position without cursor movement
 #define SYSCALL_SPAWN       20  // Create new process without replacing current
+#define SYSCALL_WAITPID     21  // Check if process is still running
+#define SYSCALL_YIELD       22  // Give up CPU to other processes
 
 // EXT2 driver request structure (matches kernel definition)
 struct EXT2DriverRequest {
@@ -159,6 +161,17 @@ static inline void sys_putchar_at(uint8_t row, uint8_t col, char c, uint8_t fg, 
 // Unlike exec, this creates a NEW process without replacing the current one
 static inline uint32_t sys_spawn(struct EXT2DriverRequest *request) {
     return (uint32_t)syscall(SYSCALL_SPAWN, (uint32_t)request, 0, 0);
+}
+
+// Wait for process to terminate (non-blocking check)
+// Returns: 1 if process is still running, 0 if terminated/not found
+static inline int32_t sys_waitpid(uint32_t pid) {
+    return syscall(SYSCALL_WAITPID, pid, 0, 0);
+}
+
+// Yield CPU to allow other processes to run
+static inline void sys_yield(void) {
+    syscall(SYSCALL_YIELD, 0, 0, 0);
 }
 
 #endif

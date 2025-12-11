@@ -2205,6 +2205,29 @@ static void cmd_kill(char *args) {
 static void cmd_exec(char *args) {
     if (!args || !args[0]) {
         sys_puts("exec: missing program name\n", 0xC, 0x0);
+        sys_puts("Usage: exec <program> [&]\n", 0x7, 0x0);
+        sys_puts("  Add & to run in background\n", 0x7, 0x0);
+        return;
+    }
+
+    // Check for background flag (&) at end
+    bool background = false;
+    int len = str_len(args);
+    
+    // Check if ends with " &" or just "&"
+    if (len >= 2 && args[len-1] == '&') {
+        background = true;
+        // Remove the & and trailing space
+        args[len-1] = '\0';
+        len--;
+        while (len > 0 && args[len-1] == ' ') {
+            args[len-1] = '\0';
+            len--;
+        }
+    }
+
+    if (!args[0]) {
+        sys_puts("exec: missing program name\n", 0xC, 0x0);
         return;
     }
 
@@ -2245,12 +2268,24 @@ static void cmd_exec(char *args) {
         .is_directory = false
     };
 
-    // Use sys_spawn instead of sys_exec to create a new process
     uint32_t new_pid = sys_spawn(&req);
     if (new_pid != 0) {
         sys_puts("[Process started: PID ", 0xA, 0x0);
         print_num(new_pid, 0xA, 0x0);
-        sys_puts("]\n", 0xA, 0x0);
+        if (background) {
+            sys_puts(" (background)]\n", 0xA, 0x0);
+            // Don't wait - return to shell immediately
+        } else {
+            sys_puts(" (foreground)]\n", 0xA, 0x0);
+            // Wait for child process to finish (foreground mode)
+            // This prevents shell from competing for keyboard input
+            while (sys_waitpid(new_pid) == 1) {
+                sys_yield();  // Give CPU to child process
+            }
+            sys_puts("[Process ", 0x7, 0x0);
+            print_num(new_pid, 0x7, 0x0);
+            sys_puts(" terminated]\n", 0x7, 0x0);
+        }
     } else {
         sys_puts("exec: failed to start process\n", 0xC, 0x0);
     }

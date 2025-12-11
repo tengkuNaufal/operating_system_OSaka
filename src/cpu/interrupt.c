@@ -34,7 +34,10 @@
 #define SYSCALL_PS          16
 #define SYSCALL_KILL        17
 #define SYSCALL_GET_RTC     18
+#define SYSCALL_PUTCHAR_AT  19
 #define SYSCALL_SPAWN       20  // Create new process without replacing current
+#define SYSCALL_WAITPID     21  // Check if process is still running
+#define SYSCALL_YIELD       22  // Give up CPU to other processes
 
 // CMOS/RTC ports
 #define CMOS_ADDRESS  0x70
@@ -212,39 +215,41 @@ static void syscall_handler(struct InterruptFrame *frame) {
             break;
         }
         case SYSCALL_TERMINATE: {
-            // Terminate current process - reload shell
-            struct ProcessControlBlock *current = process_get_current();
-            if (!current) break;
-            
-            // Reload shell at address 0
-            struct EXT2DriverRequest load_req = {
-                .buf = (void *)0,
-                .name = "shell",
-                .parent_inode = 1,  // Root directory
-                .buffer_size = 0x100000,
-                .name_len = 5,
-                .is_directory = false
-            };
-            
-            if (read(load_req) == 0) {
-                // Successfully reloaded shell
-                memcpy(current->name, "shell", 6);
-                current->current_working_dir = 1;  // Reset to root
-                
-                // Reset context to start shell fresh
-                frame->int_stack.eip = 0;
-                frame->int_stack.user_esp = 0x400000 - 4;
-                frame->cpu.eax = 0;
-                frame->cpu.ebx = 0;
-                frame->cpu.ecx = 0;
-                frame->cpu.edx = 0;
-                frame->cpu.esi = 0;
-                frame->cpu.edi = 0;
-                frame->cpu.ebp = 0;
-                current->time_quantum = 5;
-            }
-            // If reload fails, we'll just return and hope for the best
+            process_exit(0);
             break;
+            // Terminate current process - reload shell
+            // struct ProcessControlBlock *current = process_get_current();
+            // if (!current) break;
+            
+            // // Reload shell at address 0
+            // struct EXT2DriverRequest load_req = {
+            //     .buf = (void *)0,
+            //     .name = "shell",
+            //     .parent_inode = 1,  // Root directory
+            //     .buffer_size = 0x100000,
+            //     .name_len = 5,
+            //     .is_directory = false
+            // };
+            
+            // if (read(load_req) == 0) {
+            //     // Successfully reloaded shell
+            //     memcpy(current->name, "shell", 6);
+            //     current->current_working_dir = 1;  // Reset to root
+                
+            //     // Reset context to start shell fresh
+            //     frame->int_stack.eip = 0;
+            //     frame->int_stack.user_esp = 0x400000 - 4;
+            //     frame->cpu.eax = 0;
+            //     frame->cpu.ebx = 0;
+            //     frame->cpu.ecx = 0;
+            //     frame->cpu.edx = 0;
+            //     frame->cpu.esi = 0;
+            //     frame->cpu.edi = 0;
+            //     frame->cpu.ebp = 0;
+            //     current->time_quantum = 5;
+            // }
+            // // If reload fails, we'll just return and hope for the best
+            // break;
         }
         case SYSCALL_EXEC: {
             // Execute a new program: REPLACES current process (like Unix exec)
@@ -423,6 +428,30 @@ static void syscall_handler(struct InterruptFrame *frame) {
             // Use process_create to make a NEW process
             // This allocates new memory and loads the executable there
             retval = (int32_t)process_create(*req);
+            break;
+        }
+        case SYSCALL_WAITPID: {
+            // Check if a process is still running: arg1 = pid
+            // Returns: 1 if running, 0 if terminated/not found
+            uint32_t target_pid = arg1;
+            struct ProcessControlBlock *target = process_get(target_pid);
+            if (target == NULL || target->state == PROCESS_STATE_EMPTY ||
+                target->state == PROCESS_STATE_TERMINATED) {
+                retval = 0;  // Process finished or not found
+            } else {
+                retval = 1;  // Process still running
+            }
+            break;
+        }
+        case SYSCALL_YIELD: {
+            // Voluntarily give up CPU to allow other processes to run
+            struct ProcessControlBlock *current = process_get_current();
+            if (current != NULL) {
+                current->time_quantum = 0;  // Force reschedule
+            }
+            // Trigger scheduler immediately
+            scheduler_tick(frame);
+            retval = 0;
             break;
         }
         default:
