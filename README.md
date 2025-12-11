@@ -3,7 +3,7 @@
 # OSaka
 こんにちは, OSaka へようこそ~ ⸜(｡˃ ᵕ ˂ )⸝♡ 
 
-OSaka is a simple x86 32-bit operating system developed as a final project for the IF2130 Operating System course. The OS features a multitasking kernel with EXT2 filesystem support, user-mode programs, and a comprehensive shell interface.
+OSaka is a simple x86 32-bit operating system developed as a final project for the IF2130 Operating System course. The OS features a multitasking kernel with EXT2 filesystem support, user-mode programs, and a comprehensive shell interface. 
 
 ## Table of Contents
 
@@ -32,6 +32,7 @@ OSaka OS is a bare-metal operating system that demonstrates core OS concepts inc
 The system runs on x86 architecture and boots from a CD-ROM image using GRUB bootloader.
 
 ## Features
+The development of this assignment follows a milestone structure corresponding to the [Specification Book](https://docs.google.com/document/d/14q36BnuP9DiMr9wTOVrEEoj_d5YzaoNYzY5EqbNPuNs/edit?tab=t.0).
 
 ### Core Kernel Features
 
@@ -113,8 +114,7 @@ sudo apt install -y nasm gcc qemu-system-x86 make genisoimage gdb
 
 ### 2. Clone Repository
 ```
-git clone <repository-url>
-cd <project-directory>
+git clone https://github.com/labsister23/tugas-besar-os-osaka
 ```
 
 ## Running the OS
