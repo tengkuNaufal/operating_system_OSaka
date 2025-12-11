@@ -20,7 +20,7 @@ LFLAGS        = -T $(SOURCE_FOLDER)/linker.ld -melf_i386
 
 run: all
 	@qemu-system-i386 -s -drive file=$(OUTPUT_FOLDER)/$(DISK_NAME).bin,format=raw,if=ide,index=0,media=disk -cdrom $(OUTPUT_FOLDER)/$(ISO_NAME).iso
-all: build insert-shell insert-snake insert-clock
+all: build insert-shell insert-snake insert-clock insert-text
 build: iso
 clean:
 	rm -rf *.o *.iso $(OUTPUT_FOLDER)/*.o $(OUTPUT_FOLDER)/kernel $(OUTPUT_FOLDER)/$(DISK_NAME).bin $(OUTPUT_FOLDER)/shell $(OUTPUT_FOLDER)/snake $(OUTPUT_FOLDER)/clock $(OUTPUT_FOLDER)/inserter
@@ -134,4 +134,10 @@ insert-clock: disk inserter clock
 	@cd $(OUTPUT_FOLDER); ./inserter clock 1 $(DISK_NAME).bin
 	@rm -f crt0.o
 
-
+# Insert external txt file
+insert-text: disk inserter
+	@# Salin file dari source ke folder bin
+	@cp $(SOURCE_FOLDER)/user-mode/test.txt $(OUTPUT_FOLDER)/test.txt
+	@echo Inserting test.txt into root directory...
+	@# Jalankan inserter di dalam folder bin
+	@cd $(OUTPUT_FOLDER); ./inserter test.txt 1 $(DISK_NAME).bin
