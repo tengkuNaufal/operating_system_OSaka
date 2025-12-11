@@ -284,7 +284,7 @@ tugas-besar-os-OSaka/
     ├── filesystem/
     │   └── ext2.c               # EXT2 filesystem implementation
 
-    ├── header/                  # Header files (original structure preserved)
+    ├── header/                  # Header files
     │   ├── cpu/
     │   │   ├── gdt.h
     │   │   ├── idt.h
