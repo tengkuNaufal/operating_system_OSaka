@@ -1,389 +1,375 @@
 /**
  * Snake Game for Osaka OS
- * A simple snake game running in user mode
+ * Uses only stack memory - no static/global variables
  * 
- * Controls:
- *   W/↑ - Move Up
- *   S/↓ - Move Down
- *   A/← - Move Left
- *   D/→ - Move Right
- *   R   - Restart
- *   Q   - Quit
+ * Controls: W/S/A/D to move, R to restart, Q to quit
  */
 
 #include "header/user/syscall.h"
 
-// === Game Constants ===
+// === Constants ===
 #define SCREEN_WIDTH  80
 #define SCREEN_HEIGHT 25
 #define GAME_WIDTH    78
 #define GAME_HEIGHT   22
 #define GAME_OFFSET_X 1
 #define GAME_OFFSET_Y 2
-
 #define MAX_SNAKE_LENGTH 200
 #define INITIAL_LENGTH   3
-#define GAME_SPEED       80000000  // Delay loop iterations
 
-// Direction constants
 #define DIR_UP    0
 #define DIR_DOWN  1
 #define DIR_LEFT  2
 #define DIR_RIGHT 3
 
-// Colors
 #define COLOR_BLACK   0x0
 #define COLOR_GREEN   0xA
 #define COLOR_RED     0xC
 #define COLOR_YELLOW  0xE
 #define COLOR_WHITE   0xF
 #define COLOR_CYAN    0xB
-#define COLOR_BLUE    0x1
-#define COLOR_MAGENTA 0xD
 
-// === Data Structures ===
+// === Data Structures (all on stack) ===
 struct Point {
-    int x;
-    int y;
+    int16_t x;
+    int16_t y;
 };
 
-// === Game State ===
-static struct Point snake[MAX_SNAKE_LENGTH];
-static int snake_length;
-static int direction;
-static int next_direction;
-static struct Point food;
-static int score;
-static int high_score = 0;
-static int game_over;
-static int game_running;
+struct Game {
+    struct Point snake[MAX_SNAKE_LENGTH];
+    struct Point food;
+    int16_t snake_length;
+    int16_t direction;
+    int16_t next_direction;
+    int16_t game_over;
+    int16_t game_running;
+    int32_t score;
+    int32_t high_score;
+    uint32_t rand_seed;
+};
 
-// Simple random number generator (LCG)
-static uint32_t rand_seed = 12345;
+// === Inline Helper Functions ===
 
-static uint32_t rand(void) {
-    rand_seed = rand_seed * 1103515245 + 12345;
-    return (rand_seed >> 16) & 0x7FFF;
+static inline void put_char(struct Game *g, int x, int y, char c, uint8_t fg, uint8_t bg) {
+    (void)g;  // Unused, but keeps consistent API
+    if (x >= 0 && x < SCREEN_WIDTH && y >= 0 && y < SCREEN_HEIGHT) {
+        sys_putchar_at((uint8_t)y, (uint8_t)x, c, fg, bg);
+    }
 }
 
-static void srand(uint32_t seed) {
-    rand_seed = seed;
+static inline uint32_t rand_next(struct Game *g) {
+    g->rand_seed = g->rand_seed * 1103515245 + 12345;
+    return (g->rand_seed >> 16) & 0x7FFF;
 }
 
 // === Display Functions ===
 
-// Put character at specific position
-static void put_char_at(int x, int y, char c, uint8_t fg, uint8_t bg) {
-    sys_set_cursor((uint8_t)y, (uint8_t)x);
-    sys_putchar(c, fg, bg);
-}
-
-// Put string at specific position
-static void put_str_at(int x, int y, const char *str, uint8_t fg, uint8_t bg) {
-    sys_set_cursor((uint8_t)y, (uint8_t)x);
-    sys_puts(str, fg, bg);
-}
-
-// Print a number at position
-static void put_num_at(int x, int y, int num, uint8_t fg, uint8_t bg) {
-    char buf[12];
-    int i = 0;
-    
-    if (num == 0) {
-        buf[i++] = '0';
-    } else {
-        int temp = num;
-        char tmp[12];
-        int j = 0;
-        while (temp > 0) {
-            tmp[j++] = '0' + (temp % 10);
-            temp /= 10;
-        }
-        while (j > 0) {
-            buf[i++] = tmp[--j];
-        }
-    }
-    buf[i] = '\0';
-    put_str_at(x, y, buf, fg, bg);
-}
-
-// Draw the game border
-static void draw_border(void) {
-    // Top border
-    put_char_at(0, 1, '+', COLOR_CYAN, COLOR_BLACK);
+static void draw_border(struct Game *g) {
+    put_char(g, 0, 1, '+', COLOR_CYAN, COLOR_BLACK);
     for (int x = 1; x < SCREEN_WIDTH - 1; x++) {
-        put_char_at(x, 1, '-', COLOR_CYAN, COLOR_BLACK);
+        put_char(g, x, 1, '-', COLOR_CYAN, COLOR_BLACK);
     }
-    put_char_at(SCREEN_WIDTH - 1, 1, '+', COLOR_CYAN, COLOR_BLACK);
+    put_char(g, SCREEN_WIDTH - 1, 1, '+', COLOR_CYAN, COLOR_BLACK);
     
-    // Side borders
     for (int y = 2; y < SCREEN_HEIGHT - 1; y++) {
-        put_char_at(0, y, '|', COLOR_CYAN, COLOR_BLACK);
-        put_char_at(SCREEN_WIDTH - 1, y, '|', COLOR_CYAN, COLOR_BLACK);
+        put_char(g, 0, y, '|', COLOR_CYAN, COLOR_BLACK);
+        put_char(g, SCREEN_WIDTH - 1, y, '|', COLOR_CYAN, COLOR_BLACK);
     }
     
-    // Bottom border
-    put_char_at(0, SCREEN_HEIGHT - 1, '+', COLOR_CYAN, COLOR_BLACK);
+    put_char(g, 0, SCREEN_HEIGHT - 1, '+', COLOR_CYAN, COLOR_BLACK);
     for (int x = 1; x < SCREEN_WIDTH - 1; x++) {
-        put_char_at(x, SCREEN_HEIGHT - 1, '-', COLOR_CYAN, COLOR_BLACK);
+        put_char(g, x, SCREEN_HEIGHT - 1, '-', COLOR_CYAN, COLOR_BLACK);
     }
-    put_char_at(SCREEN_WIDTH - 1, SCREEN_HEIGHT - 1, '+', COLOR_CYAN, COLOR_BLACK);
+    put_char(g, SCREEN_WIDTH - 1, SCREEN_HEIGHT - 1, '+', COLOR_CYAN, COLOR_BLACK);
 }
 
-// Draw the header/score area
-static void draw_header(void) {
-    put_str_at(2, 0, "SNAKE GAME", COLOR_GREEN, COLOR_BLACK);
-    put_str_at(20, 0, "Score: ", COLOR_WHITE, COLOR_BLACK);
-    put_num_at(27, 0, score, COLOR_YELLOW, COLOR_BLACK);
-    put_str_at(35, 0, "High: ", COLOR_WHITE, COLOR_BLACK);
-    put_num_at(41, 0, high_score, COLOR_YELLOW, COLOR_BLACK);
-    put_str_at(50, 0, "WASD:Move R:Restart Q:Quit", COLOR_CYAN, COLOR_BLACK);
+static void draw_header(struct Game *g) {
+    // "SNAKE"
+    sys_putchar_at(0, 2, 'S', COLOR_GREEN, COLOR_BLACK);
+    sys_putchar_at(0, 3, 'N', COLOR_GREEN, COLOR_BLACK);
+    sys_putchar_at(0, 4, 'A', COLOR_GREEN, COLOR_BLACK);
+    sys_putchar_at(0, 5, 'K', COLOR_GREEN, COLOR_BLACK);
+    sys_putchar_at(0, 6, 'E', COLOR_GREEN, COLOR_BLACK);
+    
+    // Score
+    sys_putchar_at(0, 10, 'S', COLOR_WHITE, COLOR_BLACK);
+    sys_putchar_at(0, 11, ':', COLOR_WHITE, COLOR_BLACK);
+    
+    int32_t s = g->score;
+    int digits[6] = {0};
+    int n = 0;
+    if (s == 0) {
+        digits[n++] = 0;
+    } else {
+        while (s > 0 && n < 6) {
+            digits[n++] = s % 10;
+            s /= 10;
+        }
+    }
+    for (int i = 0; i < n; i++) {
+        sys_putchar_at(0, 12 + i, '0' + digits[n - 1 - i], COLOR_YELLOW, COLOR_BLACK);
+    }
+    for (int i = n; i < 5; i++) {
+        sys_putchar_at(0, 12 + i, ' ', COLOR_BLACK, COLOR_BLACK);
+    }
+    
+    // Controls hint
+    sys_putchar_at(0, 50, 'W', COLOR_CYAN, COLOR_BLACK);
+    sys_putchar_at(0, 51, 'A', COLOR_CYAN, COLOR_BLACK);
+    sys_putchar_at(0, 52, 'S', COLOR_CYAN, COLOR_BLACK);
+    sys_putchar_at(0, 53, 'D', COLOR_CYAN, COLOR_BLACK);
+    sys_putchar_at(0, 54, ':', COLOR_CYAN, COLOR_BLACK);
+    sys_putchar_at(0, 55, 'M', COLOR_CYAN, COLOR_BLACK);
+    sys_putchar_at(0, 56, 'o', COLOR_CYAN, COLOR_BLACK);
+    sys_putchar_at(0, 57, 'v', COLOR_CYAN, COLOR_BLACK);
+    sys_putchar_at(0, 58, 'e', COLOR_CYAN, COLOR_BLACK);
+    sys_putchar_at(0, 60, 'R', COLOR_CYAN, COLOR_BLACK);
+    sys_putchar_at(0, 61, ':', COLOR_CYAN, COLOR_BLACK);
+    sys_putchar_at(0, 62, 'R', COLOR_CYAN, COLOR_BLACK);
+    sys_putchar_at(0, 63, 's', COLOR_CYAN, COLOR_BLACK);
+    sys_putchar_at(0, 64, 't', COLOR_CYAN, COLOR_BLACK);
+    sys_putchar_at(0, 66, 'Q', COLOR_CYAN, COLOR_BLACK);
+    sys_putchar_at(0, 67, ':', COLOR_CYAN, COLOR_BLACK);
+    sys_putchar_at(0, 68, 'Q', COLOR_CYAN, COLOR_BLACK);
+    sys_putchar_at(0, 69, 'u', COLOR_CYAN, COLOR_BLACK);
+    sys_putchar_at(0, 70, 'i', COLOR_CYAN, COLOR_BLACK);
+    sys_putchar_at(0, 71, 't', COLOR_CYAN, COLOR_BLACK);
 }
 
-// Clear the game area (inside border)
-static void clear_game_area(void) {
+static void clear_game_area(struct Game *g) {
     for (int y = GAME_OFFSET_Y; y < GAME_OFFSET_Y + GAME_HEIGHT; y++) {
         for (int x = GAME_OFFSET_X; x < GAME_OFFSET_X + GAME_WIDTH; x++) {
-            put_char_at(x, y, ' ', COLOR_BLACK, COLOR_BLACK);
+            put_char(g, x, y, ' ', COLOR_BLACK, COLOR_BLACK);
         }
     }
 }
 
 // === Game Logic ===
 
-// Check if position collides with snake body
-static int collides_with_snake(int x, int y, int skip_head) {
+static int collides_with_snake(struct Game *g, int x, int y, int skip_head) {
     int start = skip_head ? 1 : 0;
-    for (int i = start; i < snake_length; i++) {
-        if (snake[i].x == x && snake[i].y == y) {
+    for (int i = start; i < g->snake_length; i++) {
+        if (g->snake[i].x == x && g->snake[i].y == y) {
             return 1;
         }
     }
     return 0;
 }
 
-// Spawn food at random position
-static void spawn_food(void) {
+static void spawn_food(struct Game *g) {
     int attempts = 0;
     do {
-        food.x = GAME_OFFSET_X + (rand() % GAME_WIDTH);
-        food.y = GAME_OFFSET_Y + (rand() % GAME_HEIGHT);
+        g->food.x = GAME_OFFSET_X + (rand_next(g) % GAME_WIDTH);
+        g->food.y = GAME_OFFSET_Y + (rand_next(g) % GAME_HEIGHT);
         attempts++;
-    } while (collides_with_snake(food.x, food.y, 0) && attempts < 1000);
+    } while (collides_with_snake(g, g->food.x, g->food.y, 0) && attempts < 500);
 }
 
-// Initialize game state
-static void init_game(void) {
-    // Reset snake
-    snake_length = INITIAL_LENGTH;
+static void init_game(struct Game *g) {
+    g->snake_length = INITIAL_LENGTH;
     
-    // Start in middle of screen
     int start_x = GAME_OFFSET_X + GAME_WIDTH / 2;
     int start_y = GAME_OFFSET_Y + GAME_HEIGHT / 2;
     
-    for (int i = 0; i < snake_length; i++) {
-        snake[i].x = start_x - i;
-        snake[i].y = start_y;
+    for (int i = 0; i < g->snake_length; i++) {
+        g->snake[i].x = start_x - i;
+        g->snake[i].y = start_y;
     }
     
-    direction = DIR_RIGHT;
-    next_direction = DIR_RIGHT;
-    score = 0;
-    game_over = 0;
+    g->direction = DIR_RIGHT;
+    g->next_direction = DIR_RIGHT;
+    g->score = 0;
+    g->game_over = 0;
+    g->rand_seed = sys_get_tick() + 7919;
     
-    // Seed random with tick count
-    srand(sys_get_tick());
-    spawn_food();
+    spawn_food(g);
 }
 
-// Draw the snake
-static void draw_snake(void) {
-    // Draw head
-    put_char_at(snake[0].x, snake[0].y, '@', COLOR_GREEN, COLOR_BLACK);
+static void draw_snake(struct Game *g) {
+    char head;
+    switch (g->direction) {
+        case DIR_UP:    head = '^'; break;
+        case DIR_DOWN:  head = 'v'; break;
+        case DIR_LEFT:  head = '<'; break;
+        case DIR_RIGHT: head = '>'; break;
+        default:        head = '@'; break;
+    }
+    put_char(g, g->snake[0].x, g->snake[0].y, head, COLOR_GREEN, COLOR_BLACK);
     
-    // Draw body
-    for (int i = 1; i < snake_length; i++) {
-        put_char_at(snake[i].x, snake[i].y, 'o', COLOR_GREEN, COLOR_BLACK);
+    for (int i = 1; i < g->snake_length; i++) {
+        put_char(g, g->snake[i].x, g->snake[i].y, 'o', COLOR_GREEN, COLOR_BLACK);
     }
 }
 
-// Draw the food
-static void draw_food(void) {
-    put_char_at(food.x, food.y, '*', COLOR_RED, COLOR_BLACK);
+static void draw_food(struct Game *g) {
+    put_char(g, g->food.x, g->food.y, '*', COLOR_RED, COLOR_BLACK);
 }
 
-// Erase the tail (for movement)
-static void erase_tail(void) {
-    put_char_at(snake[snake_length - 1].x, snake[snake_length - 1].y, ' ', COLOR_BLACK, COLOR_BLACK);
-}
-
-// Move the snake
-static void move_snake(void) {
-    // Apply buffered direction change
-    direction = next_direction;
+static void move_snake(struct Game *g) {
+    g->direction = g->next_direction;
     
-    // Calculate new head position
-    int new_x = snake[0].x;
-    int new_y = snake[0].y;
+    int new_x = g->snake[0].x;
+    int new_y = g->snake[0].y;
     
-    switch (direction) {
+    switch (g->direction) {
         case DIR_UP:    new_y--; break;
         case DIR_DOWN:  new_y++; break;
         case DIR_LEFT:  new_x--; break;
         case DIR_RIGHT: new_x++; break;
     }
     
-    // Check wall collision
+    // Wall collision
     if (new_x < GAME_OFFSET_X || new_x >= GAME_OFFSET_X + GAME_WIDTH ||
         new_y < GAME_OFFSET_Y || new_y >= GAME_OFFSET_Y + GAME_HEIGHT) {
-        game_over = 1;
+        g->game_over = 1;
         return;
     }
     
-    // Check self collision
-    if (collides_with_snake(new_x, new_y, 1)) {
-        game_over = 1;
+    // Self collision
+    if (collides_with_snake(g, new_x, new_y, 1)) {
+        g->game_over = 1;
         return;
     }
     
-    // Check food collision
-    int ate_food = (new_x == food.x && new_y == food.y);
+    int ate_food = (new_x == g->food.x && new_y == g->food.y);
+    
+    // Save old tail position BEFORE shifting (needed for growth)
+    int old_tail_x = g->snake[g->snake_length - 1].x;
+    int old_tail_y = g->snake[g->snake_length - 1].y;
     
     if (!ate_food) {
-        // Erase tail before moving
-        erase_tail();
+        // Erase tail
+        put_char(g, old_tail_x, old_tail_y, ' ', COLOR_BLACK, COLOR_BLACK);
     }
     
-    // Move body (shift all segments)
-    for (int i = snake_length - 1; i > 0; i--) {
-        snake[i] = snake[i - 1];
+    // Shift body
+    for (int i = g->snake_length - 1; i > 0; i--) {
+        g->snake[i] = g->snake[i - 1];
     }
     
-    // Move head
-    snake[0].x = new_x;
-    snake[0].y = new_y;
+    g->snake[0].x = new_x;
+    g->snake[0].y = new_y;
     
     if (ate_food) {
-        // Grow snake
-        if (snake_length < MAX_SNAKE_LENGTH) {
-            snake_length++;
+        if (g->snake_length < MAX_SNAKE_LENGTH) {
+            // Set new tail to old tail position (the segment that wasn't erased)
+            g->snake[g->snake_length].x = old_tail_x;
+            g->snake[g->snake_length].y = old_tail_y;
+            g->snake_length++;
         }
-        score += 10;
-        if (score > high_score) {
-            high_score = score;
+        g->score += 10;
+        if (g->score > g->high_score) {
+            g->high_score = g->score;
         }
-        spawn_food();
+        spawn_food(g);
     }
 }
 
-// Handle keyboard input
-static void handle_input(void) {
-    char c = sys_getchar();
-    if (c == 0) return;
+static void show_game_over(struct Game *g) {
+    int cx = SCREEN_WIDTH / 2;
+    int cy = SCREEN_HEIGHT / 2;
     
-    // Handle direction changes (prevent 180-degree turns)
-    switch (c) {
-        case 'w':
-        case 'W':
-            if (direction != DIR_DOWN) next_direction = DIR_UP;
-            break;
-        case 's':
-        case 'S':
-            if (direction != DIR_UP) next_direction = DIR_DOWN;
-            break;
-        case 'a':
-        case 'A':
-            if (direction != DIR_RIGHT) next_direction = DIR_LEFT;
-            break;
-        case 'd':
-        case 'D':
-            if (direction != DIR_LEFT) next_direction = DIR_RIGHT;
-            break;
-        case 'r':
-        case 'R':
-            // Restart game
-            clear_game_area();
-            init_game();
-            break;
-        case 'q':
-        case 'Q':
-            // Quit game
-            game_running = 0;
-            break;
-    }
-}
-
-// Display game over screen
-static void show_game_over(void) {
-    int center_x = SCREEN_WIDTH / 2;
-    int center_y = SCREEN_HEIGHT / 2;
+    // "GAME OVER"
+    sys_putchar_at(cy - 1, cx - 4, 'G', COLOR_RED, COLOR_BLACK);
+    sys_putchar_at(cy - 1, cx - 3, 'A', COLOR_RED, COLOR_BLACK);
+    sys_putchar_at(cy - 1, cx - 2, 'M', COLOR_RED, COLOR_BLACK);
+    sys_putchar_at(cy - 1, cx - 1, 'E', COLOR_RED, COLOR_BLACK);
+    sys_putchar_at(cy - 1, cx + 0, ' ', COLOR_RED, COLOR_BLACK);
+    sys_putchar_at(cy - 1, cx + 1, 'O', COLOR_RED, COLOR_BLACK);
+    sys_putchar_at(cy - 1, cx + 2, 'V', COLOR_RED, COLOR_BLACK);
+    sys_putchar_at(cy - 1, cx + 3, 'E', COLOR_RED, COLOR_BLACK);
+    sys_putchar_at(cy - 1, cx + 4, 'R', COLOR_RED, COLOR_BLACK);
     
-    put_str_at(center_x - 5, center_y - 1, "GAME OVER!", COLOR_RED, COLOR_BLACK);
-    put_str_at(center_x - 8, center_y + 1, "Final Score: ", COLOR_WHITE, COLOR_BLACK);
-    put_num_at(center_x + 5, center_y + 1, score, COLOR_YELLOW, COLOR_BLACK);
-    put_str_at(center_x - 12, center_y + 3, "Press R to Restart, Q to Quit", COLOR_CYAN, COLOR_BLACK);
-}
-
-// Simple delay
-static void delay(void) {
-    for (volatile int i = 0; i < GAME_SPEED; i++) {
-        // Busy wait
-    }
+    // "R:Restart Q:Quit"
+    sys_putchar_at(cy + 1, cx - 7, 'R', COLOR_CYAN, COLOR_BLACK);
+    sys_putchar_at(cy + 1, cx - 6, ':', COLOR_CYAN, COLOR_BLACK);
+    sys_putchar_at(cy + 1, cx - 5, 'R', COLOR_CYAN, COLOR_BLACK);
+    sys_putchar_at(cy + 1, cx - 4, 'e', COLOR_CYAN, COLOR_BLACK);
+    sys_putchar_at(cy + 1, cx - 3, 's', COLOR_CYAN, COLOR_BLACK);
+    sys_putchar_at(cy + 1, cx - 2, 't', COLOR_CYAN, COLOR_BLACK);
+    sys_putchar_at(cy + 1, cx - 1, 'a', COLOR_CYAN, COLOR_BLACK);
+    sys_putchar_at(cy + 1, cx + 0, 'r', COLOR_CYAN, COLOR_BLACK);
+    sys_putchar_at(cy + 1, cx + 1, 't', COLOR_CYAN, COLOR_BLACK);
+    sys_putchar_at(cy + 1, cx + 2, ' ', COLOR_CYAN, COLOR_BLACK);
+    sys_putchar_at(cy + 1, cx + 3, 'Q', COLOR_CYAN, COLOR_BLACK);
+    sys_putchar_at(cy + 1, cx + 4, ':', COLOR_CYAN, COLOR_BLACK);
+    sys_putchar_at(cy + 1, cx + 5, 'Q', COLOR_CYAN, COLOR_BLACK);
+    sys_putchar_at(cy + 1, cx + 6, 'u', COLOR_CYAN, COLOR_BLACK);
+    sys_putchar_at(cy + 1, cx + 7, 'i', COLOR_CYAN, COLOR_BLACK);
+    sys_putchar_at(cy + 1, cx + 8, 't', COLOR_CYAN, COLOR_BLACK);
+    
+    (void)g;  // Score display omitted for simplicity
 }
 
 // === Main Entry Point ===
 int main(void) {
-    // Initialize display
+    // ALL state on stack - no static variables!
+    struct Game game;
+    
+    // Zero out the struct
+    uint8_t *p = (uint8_t *)&game;
+    for (uint32_t i = 0; i < sizeof(struct Game); i++) {
+        p[i] = 0;
+    }
+    
     sys_clear();
     sys_activate_keyboard();
     
-    // Draw static elements
-    draw_border();
-    draw_header();
+    draw_border(&game);
+    draw_header(&game);
+    init_game(&game);
+    game.game_running = 1;
     
-    // Initialize game
-    init_game();
-    game_running = 1;
-    
-    // Game loop
-    while (game_running) {
-        // Handle input
-        handle_input();
+    while (game.game_running) {
+        char c = sys_getchar();
+        if (c != 0) {
+            switch (c) {
+                case 'w': case 'W':
+                    if (game.direction != DIR_DOWN) game.next_direction = DIR_UP;
+                    break;
+                case 's': case 'S':
+                    if (game.direction != DIR_UP) game.next_direction = DIR_DOWN;
+                    break;
+                case 'a': case 'A':
+                    if (game.direction != DIR_RIGHT) game.next_direction = DIR_LEFT;
+                    break;
+                case 'd': case 'D':
+                    if (game.direction != DIR_LEFT) game.next_direction = DIR_RIGHT;
+                    break;
+                case 'r': case 'R':
+                    clear_game_area(&game);
+                    init_game(&game);
+                    break;
+                case 'q': case 'Q':
+                    game.game_running = 0;
+                    break;
+            }
+        }
         
-        if (!game_over) {
-            // Update game state
-            move_snake();
+        if (!game.game_over) {
+            move_snake(&game);
+            draw_snake(&game);
+            draw_food(&game);
+            draw_header(&game);
             
-            // Draw game
-            draw_snake();
-            draw_food();
-            draw_header();  // Update score display
-            
-            // Game delay
-            delay();
+            // Simple delay (6 ticks = ~60ms at 100Hz)
+            uint32_t start = sys_get_tick();
+            while (sys_get_tick() - start < 6);
         } else {
-            // Game over state
-            show_game_over();
+            show_game_over(&game);
             
-            // Wait for restart or quit
-            char c = sys_getchar();
+            c = sys_getchar();
             if (c == 'r' || c == 'R') {
-                clear_game_area();
-                init_game();
+                clear_game_area(&game);
+                init_game(&game);
             } else if (c == 'q' || c == 'Q') {
-                game_running = 0;
+                game.game_running = 0;
             }
         }
     }
     
-    // Clean up and exit
     sys_clear();
-    sys_puts("Thanks for playing Snake!\n", COLOR_GREEN, COLOR_BLACK);
-    sys_puts("Returning to shell...\n", COLOR_WHITE, COLOR_BLACK);
-    
-    // Small delay before exit
-    for (volatile int i = 0; i < 50000000; i++);
-    
     sys_exit();
     return 0;
 }
+

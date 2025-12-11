@@ -211,16 +211,89 @@ static void syscall_handler(struct InterruptFrame *frame) {
             break;
         }
         case SYSCALL_TERMINATE: {
-            // Terminate current process and switch to another
-            process_exit(0);
-            // The scheduler will handle cleanup on next tick
+            // Terminate current process - reload shell
+            struct ProcessControlBlock *current = process_get_current();
+            if (!current) break;
+            
+            // Reload shell at address 0
+            struct EXT2DriverRequest load_req = {
+                .buf = (void *)0,
+                .name = "shell",
+                .parent_inode = 1,  // Root directory
+                .buffer_size = 0x100000,
+                .name_len = 5,
+                .is_directory = false
+            };
+            
+            if (read(load_req) == 0) {
+                // Successfully reloaded shell
+                memcpy(current->name, "shell", 6);
+                current->current_working_dir = 1;  // Reset to root
+                
+                // Reset context to start shell fresh
+                frame->int_stack.eip = 0;
+                frame->int_stack.user_esp = 0x400000 - 4;
+                frame->cpu.eax = 0;
+                frame->cpu.ebx = 0;
+                frame->cpu.ecx = 0;
+                frame->cpu.edx = 0;
+                frame->cpu.esi = 0;
+                frame->cpu.edi = 0;
+                frame->cpu.ebp = 0;
+                current->time_quantum = 5;
+            }
+            // If reload fails, we'll just return and hope for the best
             break;
         }
         case SYSCALL_EXEC: {
-            // Execute a new program: arg1 = pointer to EXT2DriverRequest
+            // Execute a new program: REPLACES current process (like Unix exec)
+            // arg1 = pointer to EXT2DriverRequest
             struct EXT2DriverRequest *req = (struct EXT2DriverRequest *)arg1;
-            uint32_t new_pid = process_create(*req);
-            retval = (int32_t)new_pid;
+            
+            // Get current process
+            struct ProcessControlBlock *current = process_get_current();
+            if (!current) {
+                retval = 0;
+                break;
+            }
+            
+            // Load new executable at address 0 (replacing current process)
+            struct EXT2DriverRequest load_req = {
+                .buf = (void *)0,  // Always load at address 0
+                .name = req->name,
+                .parent_inode = req->parent_inode,
+                .buffer_size = 0x100000,  // 1 MiB max
+                .name_len = req->name_len,
+                .is_directory = false
+            };
+            
+            if (read(load_req) != 0) {
+                // Failed to load - return error but don't crash
+                retval = 0;
+                break;
+            }
+            
+            // Update process name
+            memset(current->name, 0, PROCESS_NAME_LENGTH);
+            size_t name_len = req->name_len;
+            if (name_len >= PROCESS_NAME_LENGTH) name_len = PROCESS_NAME_LENGTH - 1;
+            memcpy(current->name, req->name, name_len);
+            
+            // Reset context to start executing new program at address 0
+            frame->int_stack.eip = 0;  // New program entry point
+            frame->int_stack.user_esp = 0x400000 - 4;  // Reset stack to top of 4MB
+            frame->cpu.eax = 0;
+            frame->cpu.ebx = 0;
+            frame->cpu.ecx = 0;
+            frame->cpu.edx = 0;
+            frame->cpu.esi = 0;
+            frame->cpu.edi = 0;
+            frame->cpu.ebp = 0;
+            
+            // Reset process state
+            current->time_quantum = 5;
+            
+            retval = current->pid;  // Return current PID (same process, new image)
             break;
         }
         case SYSCALL_GETPID: {
